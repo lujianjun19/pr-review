@@ -1,0 +1,23 @@
+{
+  "name": "settings-parsing",
+  "description": "Configuration parsing hides an invalid value behind a dangerous fallback, and a helper mutates a shared default argument.",
+  "intent": "Tolerate malformed configuration values\n\nAn invalid PORT no longer crashes start-up. Adds merge_settings() to layer overrides on defaults.",
+  "defects": [
+    {
+      "id": "D1",
+      "path": "app/settings.py",
+      "evidence": "        return 0",
+      "severity": "medium",
+      "category": "error-handling",
+      "description": "An invalid PORT silently becomes port 0, which binds a random free port instead of failing or using the documented default."
+    },
+    {
+      "id": "D2",
+      "path": "app/settings.py",
+      "evidence": "def merge_settings(overrides, defaults={}):",
+      "severity": "medium",
+      "category": "bug",
+      "description": "The mutable default dictionary is shared and mutated, so overrides from one call leak into every later call that relies on the default."
+    }
+  ]
+}

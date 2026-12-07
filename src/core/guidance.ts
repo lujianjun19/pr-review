@@ -155,9 +155,17 @@ export function guidanceForPath(path: string, refs: GuidanceRef[]): GuidanceRef[
   return refs.filter((ref) => appliesTo(ref, path));
 }
 
+/**
+ * Git metadata that decides what a diff shows: attributes can mark a path
+ * binary or route it through a filter, ignore rules hide new files, and a
+ * submodule change replaces code with a pointer.
+ */
+const GIT_FILTER_NAMES = [".gitattributes", ".gitignore", ".gitmodules"];
+
 /** Reports whether a changed path is itself review configuration or guidance. */
 export function isReviewConfiguration(path: string): boolean {
   if (path === ".pr-review/rules.json") return true;
+  if (GIT_FILTER_NAMES.includes(baseName(path))) return true;
   if (COPILOT_FILE.test(path) || INSTRUCTIONS_FILE.test(path)) return true;
   return SCOPED_NAMES.includes(baseName(path));
 }

@@ -50,6 +50,11 @@ export interface ChangedFile {
   minSeverity?: Severity;
   /** Risk labels matched from the path, e.g. "security" or "contract". */
   signals?: string[];
+  /**
+   * Identity of the diff written into the payload, for reviewable files.
+   * A verdict counts only while it was recorded against this same diff.
+   */
+  diffHash?: string;
 }
 
 /** A risk-ordered group of files reviewed together in one pass. */
@@ -57,6 +62,7 @@ export interface Batch {
   id: number;
   label: string;
   files: string[];
+  /** Diff-based estimate while batching; the rendered payload's size once prepare has written it. */
   estTokens: number;
   risk: number;
   /** True when the batch is large enough to deserve an explicit risk plan first. */
@@ -126,6 +132,12 @@ export interface RunMeta {
   riskTier?: RiskTier;
   /** Repository guidance files read from the base revision. */
   guidanceFiles?: string[];
+  /**
+   * True when the description or the commit messages carry author-written text,
+   * whose concrete claims finalize then requires to be checked. Absent in runs
+   * prepared before the claims check existed, which are never gated on it.
+   */
+  intentClaims?: boolean;
 }
 
 export type Severity = "critical" | "high" | "medium" | "low";
@@ -182,6 +194,53 @@ export interface FindingChallenge {
   /** Who challenged, e.g. "subagent" or "self". */
   by: string;
   at: string;
+  /**
+   * Code that contradicts the claim, required for a refutation and verified to
+   * exist. `path` is a file at the source revision, or `intent.md`.
+   */
+  evidence?: { path: string; text: string };
+  /**
+   * Set when a refutation was held as uncertain because the finding is about a
+   * protected subject; see core/protectedSubjects.ts.
+   */
+  heldFrom?: "refuted";
+  protectedSubject?: string;
+}
+
+/** How a concrete claim in the change's description compares with the code. */
+export type ClaimStatus = "holds" | "partial" | "contradicted" | "unverifiable";
+
+/**
+ * A concrete statement the author makes about the change ("X is guarded",
+ * "Y is the single source of truth", "Z is unchanged"), checked against the code.
+ *
+ * Reading a change against its description as a whole tends to stop at "it
+ * looks like it does that". A claim the code keeps only in part is an intent
+ * defect that such a reading misses, so each claim is recorded and settled on
+ * its own, anchored to the author's words and to the code.
+ */
+export interface DescriptionClaim {
+  id: string;
+  /** The claim as the author wrote it, verbatim from intent.md. */
+  quote: string;
+  status: ClaimStatus;
+  /** What was checked; for a partial or contradicted claim, where it falls short. */
+  detail: string;
+  /** Code that keeps or breaks the claim, verified to exist at the source revision. */
+  evidence?: { path: string; text: string };
+  /** Finding that reports the shortfall of a partial or contradicted claim. */
+  finding?: string;
+  /** Open question, when the shortfall is not a confirmed defect. */
+  question?: string;
+  by: string;
+  at: string;
+}
+
+/** Every description claim checked in a run, keyed by the claim's wording. */
+export interface ClaimLedger {
+  claims: DescriptionClaim[];
+  /** Set when the reviewer found no concrete, checkable claim, with the reason. */
+  none?: { reason: string; at: string };
 }
 
 /** One review finding. Free-form prose is confined to problem/fix. */
@@ -202,6 +261,8 @@ export interface Finding {
   verification?: FindingVerification;
   /** Existing thread id when this finding duplicates one. */
   dupOfThread?: number;
+  /** Id of the finding of the same run this one duplicates. */
+  dupOfFinding?: string;
   /** True when the defect exists in the base revision and was not introduced by this change. */
   preExisting?: boolean;
   /** Why the reviewer flagged it: the reasoning chain, shown collapsed in posted comments. */
@@ -222,6 +283,8 @@ export interface FileVerdict {
   batch: number;
   verdict: VerdictValue;
   note?: string;
+  /** Diff identity the verdict was recorded against; see ChangedFile.diffHash. */
+  diffHash?: string;
   at: string;
 }
 
@@ -229,6 +292,19 @@ export interface ValidationRecord {
   command: string[];
   cwd: string;
   sourceSHA: string;
+  /**
+   * The code the command actually ran on. Absent in records written before it
+   * was captured.
+   */
+  checkout?: {
+    at: "checkout" | "source";
+    head?: string;
+    dirty: boolean;
+    /** Whether that code is the reviewed revision; otherwise the result is no evidence about it. */
+    matchesSource: boolean;
+  };
+  /** Credential variables removed from the command's environment (names only). */
+  withheldEnv?: string[];
   startedAt: string;
   durationMs: number;
   exitCode: number;
@@ -244,12 +320,44 @@ export interface NoteInput {
   findings?: Partial<Finding>[];
   /** Finding ids to mark retracted: the underlying claim was wrong. Terminal. */
   retract?: string[];
-  /** Independent challenge results keyed by finding id. */
-  challenges?: { id: string; outcome: ChallengeOutcome; detail: string; by?: string }[];
-  /** Findings that an existing thread already covers. Terminal. */
-  duplicates?: { id: string; thread: number }[];
+  /**
+   * Independent challenge results keyed by finding id. A refutation must quote
+   * the contradicting code in `evidence`, from `path` (default: the finding's
+   * file).
+   */
+  challenges?: {
+    id: string;
+    outcome: ChallengeOutcome;
+    detail: string;
+    by?: string;
+    evidence?: string;
+    path?: string;
+  }[];
+  /**
+   * Findings that an existing thread (`thread`) or another finding of this run
+   * (`of`) already covers. Terminal.
+   */
+  duplicates?: { id: string; thread?: number; of?: string }[];
   /** Severity corrections for recorded findings; the fingerprint does not depend on severity. */
   reclassify?: { id: string; severity: Severity }[];
+  /**
+   * Concrete claims from the description, checked against the code. `quote` must
+   * appear in intent.md; `evidence` must exist in `path` at the source revision.
+   * A claim that holds needs evidence; a partial or contradicted one needs a
+   * `finding` id or an open `question`.
+   */
+  claims?: {
+    quote: string;
+    status: ClaimStatus;
+    detail: string;
+    evidence?: string;
+    path?: string;
+    finding?: string;
+    question?: string;
+    by?: string;
+  }[];
+  /** Why the description makes no concrete, checkable claim about the change. */
+  noClaims?: string;
 }
 
 /**
@@ -263,6 +371,8 @@ export interface PriorFinding {
   threadId: number;
   findingId: string;
   path?: string;
+  /** Where the file lives now, when it moved since the thread was posted. */
+  currentPath?: string;
   line?: number;
   /** Thread status at prepare time, e.g. "active" or "fixed". */
   status: string;
@@ -285,6 +395,8 @@ export interface ReviewResult {
   depth: ReviewDepth;
   ok: boolean;
   coverage: { covered: number; total: number };
+  /** Changed files that were not reviewed line by line (skipped or stat-only). */
+  notReviewed?: number;
   counts: {
     critical: number;
     high: number;
@@ -301,4 +413,6 @@ export interface ReviewResult {
   blocking: number;
   suggestedVerdict: "approve" | "request-changes" | "needs-clarification" | "incomplete";
   riskTier?: RiskTier;
+  /** Description claims checked, by outcome. Absent when none were recorded. */
+  claims?: Record<ClaimStatus, number>;
 }

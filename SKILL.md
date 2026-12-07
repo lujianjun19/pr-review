@@ -49,8 +49,16 @@ Pick the scope from what the user asked for. If both a branch and uncommitted ch
 and the request is ambiguous, ask which.
 
 For a pull request, add `--since <iteration>` when re-reviewing one you have reviewed before: only the
-changes since that iteration are then in scope. Add `--reset` to discard an earlier pass over the same
-revision.
+changes since that iteration are then in scope. Re-running `prepare` on the same revision resumes:
+verdicts carry over only for files whose diff is unchanged, and `prepare` lists how many it discarded —
+review those files again. Add `--reset` to discard the earlier pass entirely.
+
+A working tree is not pinned. If you or the user edit files after `prepare`, `finalize` blocks until
+you run `prepare --working-tree` again.
+
+A branch or working-tree review has no description. When the user has requirements or acceptance
+criteria for the change, pass them with `--intent-file <requirements.md>`: the file is added to
+`intent.md` and reviewed against like a description.
 
 `--depth quick|standard|deep` (default `standard`) sets thoroughness. Use `deep` when the user asks
 for it or the change is security- or data-critical; `quick` only when asked for a fast pass.
@@ -64,17 +72,23 @@ for it or the change is security- or data-critical; `quick` only when asked for 
 The summary tells you the batch list, pinned revisions, rule files, Azure DevOps policy/PR-status
 signals, and every file that will **not** be reviewed with the reason. `policies.json` and
 `builds.json` retain the bounded API evidence; an unavailable endpoint is a validation gap, not a
-prepare failure. Those exclusions and gaps must appear in your final Summary. It also reports:
+prepare failure. PR statuses are reduced to the latest state of each check, so a failure that a
+later run fixed is not reported. Those exclusions and gaps must appear in your final Summary. It
+also reports:
 
 - **intent** — `intent.md` holds the title, description and linked work items (or, for a branch,
-  the commit messages). An excerpt opens every payload.
+  the commit messages). An excerpt opens every payload. A description that is only an unfilled
+  template (headings, comments, unchecked boxes) is reported as such: say in the Summary that the
+  author stated no intent beyond the title and work items.
 - **guidance** — `AGENTS.md`, `CLAUDE.md`, `REVIEW.md` and Copilot instruction files that govern
   the changed paths, collected in `guidance.md`. Read it once per review.
 - **risk tier** — a suggested number of human approvers (0, 1 or 2) with its reasons. Advisory only:
   quote it in the Summary; never vote or assign reviewers because of it.
 - **prior prr findings** — threads posted by earlier runs, in `prior-findings.json` (see Re-review).
 - **WARNING: this change edits review configuration** — rules and guidance are always read from the
-  base revision, so the change cannot loosen its own review. Review the edit itself.
+  base revision, and whether a file is binary is decided from its content, so the change cannot
+  loosen its own review. This includes `.gitattributes`, `.gitignore` and `.gitmodules`. Review the
+  edit itself.
 
 Commands after `prepare` only infer a run that belongs to the current git repository. Outside that
 repository — or when several repos are in play — pass `--dir <run-directory>` explicitly; the tool
@@ -86,6 +100,11 @@ Read `payload/bNN.md` from the run directory. It contains everything you need: t
 per-file metadata, any project rules that apply to those paths, and existing threads on those files.
 Duplicate generated outputs (for example equivalent multi-target `.g.cs` files) are collapsed: one
 representative is reviewed and the twins appear as `stat-only` with a `duplicate-of:<path>` reason.
+A large JSON change (for example a generated OpenAPI document) is shown as a **structural summary**
+instead of its line diff: added, removed and changed keys, with key order ignored; for OpenAPI,
+operations, parameters, responses and schema properties with their required flags. Review the
+summary like a diff; read exact lines with `prr diff --path`, `prr context` or `prr grep` before
+quoting evidence.
 
 **Line numbers in the payload are real.** The number left of each line is its line number in the
 source revision — report it as-is, never count lines yourself. Lines marked `-|` were removed and
@@ -98,26 +117,41 @@ If the batch header says `plan first: yes`, list the risks worth checking before
 then check them.
 
 Check each change against the **Stated intent** section: a change that does something other than
-what was asked, or only part of it, is a finding. Rules stated in repository guidance are constraints
-like project rules; style or tone guidance is never a reason to report.
+what was asked, or only part of it, is a finding. Note every specific **claim** the author makes
+about the change as you read; step 3a settles them. Rules stated in repository guidance are
+constraints like project rules; style or tone guidance is never a reason to report.
 
 Existing threads are listed with their **replies**. If the author already answered a point, do not
 raise it again unless the answer is wrong — and then say why.
 
 A defect you notice in code this change did not introduce is **pre-existing**: record it with
 `"preExisting": true`. It is reported in its own section, never blocks the verdict, and is not posted
-unless the user asks.
+unless the user asks. A defect the change claims to fix or guard against is never pre-existing: a
+remaining instance is a shortfall of that claim (step 3a).
 
 Read more only when a candidate finding cannot be confirmed from the payload:
 
 ```
-node "<skill>/bin/prr.mjs" context --path <file> [--start <n>] [--end <n>]
-node "<skill>/bin/prr.mjs" grep <symbol> [--path <pathspec>] [--files-only]
+node "<skill>/bin/prr.mjs" context --path <file> [--start <n>] [--end <n>] [--rev base]
+node "<skill>/bin/prr.mjs" grep <symbol> [--path <pathspec>] [--files-only] [--rev base]
+node "<skill>/bin/prr.mjs" diff --path <changed-file>
 ```
 
-`context` returns 120 lines from `--start` by default; pass `--end` to widen it. Use `grep` — not
-shell `grep` or `rg` — to find call sites and definitions: the repository may hold only the fetched
-commits with no checkout, so a working-tree search silently finds nothing.
+`context` returns 120 lines from `--start` by default; pass `--end` to widen it. Very long lines
+are shortened; quote evidence only from what is shown. Use `grep` — not shell `grep` or `rg` — to
+find call sites and definitions: the repository may hold only the fetched commits with no checkout,
+so a working-tree search silently finds nothing. `--rev base` reads or searches the code as it was
+before the change — for removed callers or the old behaviour; its line numbers never anchor a
+finding. A search reports its mode (literal or regex) and scope; "no match" is evidence about that
+search only, not proof that no caller exists elsewhere.
+
+A deleted file has no lines to comment on, but its removal can still break code: read its old side
+with `prr context --rev base` or `prr diff --path`, and look for remaining users with `prr grep`.
+
+The payload ends with **Other changed files in this review**: files in other batches or not
+reviewed, related ones first. When a change in this batch depends on one of them (an interface and
+its implementation, a schema and its reader, a caller and a changed signature), read that file's
+change with `prr diff --path` instead of assuming it did not move.
 
 Judge each file against every dimension in `reference/standards.md` that its change touches.
 
@@ -189,6 +223,39 @@ If independent subagents are available, dispatch batches in parallel: give each 
 `reference/standards.md`, and the JSON contract above. Validate their findings yourself before
 recording them.
 
+### 3a. Settle every claim the description makes
+
+The description and commit messages state specific things about the change: a value is guarded, a
+module is the single source, behaviour is unchanged, a case is now covered, a rule applies
+everywhere. Each is a **claim**. List every one and test it against the code on its own, at every
+place it applies, rather than against your overall impression of the change. The step is done when
+every claim has a status.
+
+```json
+{ "claims": [
+  { "quote": "Totals and rows are rounded to two decimals", "status": "holds",
+    "detail": "Both paths call roundTo(value, 2).",
+    "evidence": "return roundTo(value, 2);", "path": "src/report/format.ts" },
+  { "quote": "negative zero is guarded", "status": "partial",
+    "detail": "The total is clamped; per-row values are not.", "finding": "<finding-id>" },
+  { "quote": "no behaviour change for existing callers", "status": "unverifiable",
+    "detail": "Needs the integration suite, which cannot run here." }
+] }
+```
+
+- `quote` is the claim copied verbatim from `intent.md`; `prr note` rejects wording that is not there.
+- `holds` needs `evidence` and `path`: the code that keeps the claim.
+- `partial` and `contradicted` need a `finding` id (record the finding in step 3 first) or an open
+  `question`. The shortfall is introduced by this change, even where the gap itself is older.
+- `unverifiable` means the claim depends on something you cannot run or see here; it is a validation
+  gap in the Summary.
+- When the author states nothing checkable about the change itself, record
+  `{"noClaims": "<why>"}` instead.
+
+`finalize` blocks until this is done at standard and deep depth whenever the author wrote a
+description or commit messages. A `--since` re-review is not gated; settle only the claims added since
+the earlier review.
+
 ### 3b. Challenge every blocking finding
 
 Evidence verification proves the quoted code exists, not that the claim about it is true. Before
@@ -197,12 +264,18 @@ finalizing, try to **refute** each finding the depth requires (see the table in 
 Preferably dispatch a fresh subagent per finding (or per batch of findings) with: the finding, the
 payload it came from, and this instruction: *"Try to prove this finding wrong. Read the surrounding
 code with `prr context` and `prr grep`. Answer `confirmed`, `refuted` or `uncertain`, with what you
-checked."* Without subagents, re-read the code yourself with that adversarial instruction, and record
+checked. To refute, quote the code that contradicts the claim."* Without subagents, re-read the code
+yourself with that adversarial instruction, and record
 `"by": "self"`.
+
+What does not refute a finding: a bounded search that found no caller, a test whose name suggests
+the case is covered (it may not run, or not assert it), a passing test that does not exercise the
+claimed path, or one unsuccessful attempt to reproduce. Those make the answer `uncertain`.
 
 ```json
 { "challenges": [
-  { "id": "<finding-id>", "outcome": "confirmed", "detail": "Traced listAll() with 20 items, size 10: page 2 is skipped.", "by": "subagent" }
+  { "id": "<finding-id>", "outcome": "confirmed", "detail": "Traced listAll() with 20 items, size 10: page 2 is skipped.", "by": "subagent" },
+  { "id": "<other-id>", "outcome": "refuted", "detail": "Callers clamp the size before this point.", "evidence": "const size = Math.max(1, requested);", "path": "src/api/handler.ts", "by": "subagent" }
 ] }
 ```
 
@@ -210,7 +283,16 @@ checked."* Without subagents, re-read the code yourself with that adversarial in
 node "<skill>/bin/prr.mjs" note --file <challenges.json>
 ```
 
-- `refuted` retracts the finding immediately; it never reaches the author.
+- `refuted` needs `evidence`: code copied verbatim from the source revision that contradicts the
+  claim (a guard, a caller, a type, a comment), with `path` when it is not in the finding's file, or
+  `"path": "intent.md"` for a stated intent. `prr note` rejects a refutation whose quote does not
+  exist or repeats the finding's own evidence. Without such a line, the answer is `uncertain`.
+- A verified `refuted` retracts the finding; it never reaches the author, and the report lists it
+  under "Retracted by independent challenge". Give that count in the Summary.
+- A refutation of a **protected subject** — memory safety, concurrency, declaration consistency,
+  behaviour or compatibility change, an unused parameter — is held as `uncertain`: removing a
+  correct finding there costs most, and a challenger's confidence is least reliable. The finding
+  goes to Open Questions with both arguments.
 - `uncertain` routes it to **Open Questions** at finalize.
 - `confirmed` keeps it; the detail is posted under "Why this was flagged".
 
@@ -222,9 +304,10 @@ node "<skill>/bin/prr.mjs" finalize
 
 This verifies every finding's evidence against the source revision, resolves its line, re-files it if
 the evidence belongs to another changed file, applies path thresholds and the Low cap, checks that
-every finding the depth requires has been challenged, checks coverage, and shortlists possible
-duplicates of existing threads. It writes `result.json` (counts and a suggested verdict) and exits
-non-zero while coverage or challenges are incomplete.
+every finding the depth requires has been challenged and that the description's claims were settled,
+checks coverage, and shortlists possible duplicates of existing threads. It writes `result.json`
+(counts and a suggested verdict) and exits non-zero while coverage, challenges or claims are
+incomplete.
 
 **Do not produce a verdict until `finalize` reports OK.**
 
@@ -234,13 +317,17 @@ Act on what it reports:
   move the item to **Open Questions**. Never publish it as a finding.
 - Possible duplicate — decide using the rule below. If it is a duplicate, record
   `{"duplicates": [{"id": "<finding-id>", "thread": <thread-id>}]}` with `prr note --file` and
-  mention it in the Summary instead. Re-noting a finding never changes it: its id is unchanged, so
+  mention it in the Summary instead. Two findings of this run on the same lines (common when
+  subagents review in parallel) are listed too; if they share a root cause, keep the clearer one
+  and record `{"duplicates": [{"id": "<dropped-id>", "of": "<kept-id>"}]}`. Re-noting a finding never changes it: its id is unchanged, so
   the second record is ignored. To correct a severity, record
   `{"reclassify": [{"id": "<finding-id>", "severity": "medium"}]}`.
 - Unconfirmed — the challenge was uncertain. Report it under **Open Questions**, not Findings.
 - Suppressed — verified but below a path's `minSeverity`, over `maxLowFindings`, or Low in a quick
   review. Give the count in the Summary; do not list them as findings.
 - Needs an independent challenge — go back to step 3b.
+- Description claims not checked — go back to step 3a.
+- A claim rests on a retracted finding — check the claim again and record it anew.
 
 ### Retracting a wrong finding
 
@@ -284,6 +371,14 @@ This runs an explicit argv vector without a shell and writes a redacted, capped 
 `validations.jsonl`. A non-zero command returns the same exit code. Never claim a command passed
 unless its recorded exit code is zero.
 
+- Running tests or builds executes code from the change. Credential variables (tokens, keys,
+  passwords) are removed from the command's environment, but it still runs as the user. For a pull
+  request from an author the user does not trust, ask before running anything.
+- `prr` never checks out the reviewed revision in the user's repository, so a plain run tests
+  whatever is checked out; the record says so, and `finalize` lists such runs as no evidence about
+  the change. Add `--at source` to run in a temporary detached worktree at the source revision
+  (its dependencies are not installed). A result supports only the revision it ran on.
+
 `finalize --render` prints the findings block for your report. `finalize --format sarif` emits SARIF
 2.1.0 and `--format json` the raw findings, for a pipeline that consumes them.
 
@@ -307,11 +402,16 @@ node "<skill>/bin/prr.mjs" post --resolve <thread-id> [--resolution withdrawn] [
 ```
 
 `--resolve` only accepts threads listed in `prior-findings.json`; it never touches a human's thread.
+It keeps a thread open while this run reports the same defect (same finding id, or a finding on the
+lines its evidence occupies), and refuses `fixed` while the quoted evidence is still present. If you
+confirmed the defect is fixed elsewhere despite that, add `--confirm-fixed`. When a file was renamed,
+`prior-findings.json` gives its `currentPath`.
 
 ### 5. Report, then stop
 
-Present Summary, Findings, Open Questions (if any), and Verdict. Then, for a pull request, ask whether
-to post; do nothing else until the user answers. A branch or working-tree review ends here.
+Present Summary, Behavior changes (if any), Findings, Open Questions (if any), Pre-merge decisions (if
+any), and Verdict. Then, for a pull request, ask whether to post; do nothing else until the user
+answers. A branch or working-tree review ends here.
 
 ## Project rules
 
@@ -384,10 +484,25 @@ harmless refactors. Note meaningful positives briefly.
 
 ### Summary
 
-One paragraph: what the change does and whether it matches the stated intent, the suggested risk
+One paragraph: what the change does and whether it matches the stated intent, the description claims
+checked (counts by status; each `unverifiable` one is a validation gap), the suggested risk
 tier, batch coverage, files excluded by triage and why, validation performed, remaining gaps,
-findings suppressed by thresholds or caps (count only), any confirmed issue omitted because an
-existing thread already covers it, and the state of earlier prr findings on a re-review.
+findings suppressed by thresholds or caps (count only), findings retracted by an independent
+challenge (count only), any confirmed issue omitted because an existing thread already covers it,
+and the state of earlier prr findings on a re-review.
+
+### Behavior changes (optional)
+
+Material changes in what existing callers, users or data see, including intended ones with no
+defect: a removed option, a changed default, a new failure mode, a different output. When at least
+two concrete scenarios are supported by the code, use a compact table:
+
+| Scenario | Before | After |
+|---|---|---|
+
+Cite the code that supports each row. Never invent the old behaviour; when only one effect exists,
+one sentence is enough. A defect belongs in Findings; do not describe it twice. Omit the section
+when nothing material changes.
 
 ### Findings
 
@@ -398,6 +513,18 @@ Pre-existing issues follow in their own section.
 
 Only questions whose answers could change correctness, severity, or the verdict, each with the file,
 line, and the exact evidence needed. Do not disguise speculative findings as questions.
+
+### Pre-merge decisions (optional)
+
+Short bullets, each led by an action, only where the review supports one:
+
+- **Required fix** — a demonstrated contract break (a finding): what must hold after the fix.
+- **Acceptance check** — a behaviour the evidence cannot settle: the setup, steps and observable
+  pass condition. Say whether existing tests already exercise it.
+- **Maintainer choice** — a real compatibility or scope trade-off: the option you recommend and
+  the cost of the other.
+
+Omit the section when none applies.
 
 ### Verdict
 
@@ -418,7 +545,11 @@ node "<skill>/bin/prr.mjs" post [--min-severity medium] [--summary <path.md>]
 ```
 
 Critical and High are posted by default; Medium and Low require the user to say so. Pre-existing
-findings need `--include-pre-existing`. Posting is idempotent — a finding (also one posted by an
+findings need `--include-pre-existing`. Posting first checks the pull request: it stops when the
+author pushed a newer iteration than the one reviewed (re-review it with `--since`, or add
+`--allow-stale` only with the user's approval) or when the pull request is no longer active. If any
+thread fails to post, `post` exits non-zero and holds the summary back; re-run the same command to
+retry. Posting is idempotent — a finding (also one posted by an
 earlier run), retraction correction, or identical summary correction is never posted twice — and
 only verified, located, non-duplicate, non-suppressed findings are eligible. A posted summary ends
 with a generated `prr result:` line that pipelines can parse. Report what was posted and what was
@@ -437,4 +568,5 @@ explicit approval.
 - Do not read a whole file when the payload already answers the question.
 - Do not skip `finalize`, and do not issue a verdict while it reports blockers.
 - Do not let the agent that found an issue be its only judge; challenge blocking findings.
+- Do not take the description's claims on trust; settle each one against the code (step 3a).
 - Do not block a change on a pre-existing defect, or repeat a point the author already answered.

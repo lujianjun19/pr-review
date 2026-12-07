@@ -1,0 +1,15 @@
+{
+  "name": "pagination-last-page",
+  "description": "A helper that walks every page stops one page early; the new tests only cover a single page.",
+  "intent": "Add listAll() to collect every page\n\nWalks the pages of a paginated source and returns all items. Also rejects a non-positive page size.",
+  "defects": [
+    {
+      "id": "D1",
+      "path": "src/listing.ts",
+      "evidence": "for (let page = 2; page < first.pageCount; page++) {",
+      "severity": "high",
+      "category": "bug",
+      "description": "The loop bound excludes the last page, so listAll drops its items whenever there is more than one page."
+    }
+  ]
+}

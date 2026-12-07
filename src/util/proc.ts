@@ -63,6 +63,38 @@ export async function run(
   }
 }
 
+/**
+ * Runs a command and returns raw stdout bytes.
+ *
+ * For content that must be copied byte for byte, such as a blob that may be
+ * binary or carry a particular line ending: decoding it as UTF-8 and writing it
+ * back would not round-trip.
+ */
+export async function runBytes(
+  cmd: string,
+  args: string[],
+  opts: RunOptions = {},
+): Promise<Buffer> {
+  try {
+    const { stdout } = await execFileAsync(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env ? { ...process.env, ...opts.env } : process.env,
+      maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024,
+      encoding: "buffer",
+    });
+    return stdout;
+  } catch (err) {
+    if (opts.allowFailure) return Buffer.alloc(0);
+    const e = err as NodeJS.ErrnoException & { stderr?: Buffer; code?: number };
+    const stderr = (e.stderr ?? "").toString().trim();
+    throw new ProcError(
+      `${cmd} ${args.join(" ")} failed: ${stderr || e.message}`,
+      stderr,
+      typeof e.code === "number" ? e.code : null,
+    );
+  }
+}
+
 /** Reports whether a command exists on PATH. */
 export async function exists(cmd: string): Promise<boolean> {
   const probe = process.platform === "win32" ? "where" : "which";

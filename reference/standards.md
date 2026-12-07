@@ -8,6 +8,10 @@ applicable dimensions pass.
 - Logic against stated intent — does the code do what the title, description, and linked work item say?
   The payload's **Stated intent** section carries them; a partial or divergent implementation is a
   finding.
+- Claims in the description — every specific statement the author makes about the change ("X is
+  guarded", "Y is the single source", "Z is unchanged", "W is covered by tests") holds at every place
+  it applies, not only where the code was edited. A claim kept in one place and missed in another is
+  a partial implementation.
 - Boundary conditions: empty, null/undefined, zero, negative, maximum, off-by-one.
 - Inverted, short-circuited, or accidentally always-true conditions.
 - Units, currency, timezone, precision, and rounding. Float equality on money or measurements.
@@ -56,6 +60,20 @@ applicable dimensions pass.
 - Removed validation or narrowed checks.
 - Behavior changes with no matching test update.
 - Silent fallback changes — a default that now hides a failure that used to surface.
+- Removals: a deleted file, export, option or field has no added lines to read, but remaining
+  callers, configuration and documentation still use it. Read the old side and search for users.
+
+## Behavior and impact
+
+Apart from defects, note what existing callers, users or stored data experience differently after
+the change, including intended changes. For each material effect, name the trigger, the behaviour
+before and after, and who is affected; cite the code. Keep it distinct from findings:
+
+- An intended change with a documented migration is a behavior change, not a finding.
+- A change that breaks an established contract (documented, tested, or relied on by an unchanged
+  caller) is a finding; before calling it a maintainer choice, look for that contract.
+- Do not invent old behaviour, and do not report a category for every change. Unchanged behaviour
+  needs no row.
 
 ## Performance
 
@@ -102,6 +120,8 @@ the defect exist at the base revision with the same inputs?
   normally.
 - **Pre-existing** — the defect is in code the change did not touch and did not make newly
   reachable. Record it with `"preExisting": true`; it never blocks the verdict.
+- **Claimed** — the change says it fixes, guards against or removes the defect. A remaining instance
+  is introduced, wherever it lives: the change is the reason a reader now believes it is gone.
 
 When unsure, it is introduced if the change is the reason a user would now hit it.
 
@@ -116,6 +136,23 @@ The challenger's job is to break the claim, not to agree with it. Check, in orde
 3. **Intent** — is the behaviour deliberate, per the stated intent, guidance, or a code comment?
 4. **Impact** — does the severity match the consequence?
 
-Answer `refuted` when any step disproves the claim, `uncertain` when the answer depends on something
-the code does not show, and `confirmed` only after a concrete trace. Severity disagreements are not
-refutations: correct the severity with `reclassify` instead.
+Answer `refuted` only when a specific line disproves the claim, and quote that line as the
+refutation's evidence; `uncertain` when the answer depends on something the code does not show, or
+when you doubt the claim but cannot point at the contradicting code; and `confirmed` only after a
+concrete trace. "Suspicious", "cannot verify" and "low value" are not refutations. Severity
+disagreements are not refutations either: correct the severity with `reclassify` instead.
+
+Evidence that looks like a refutation but is not:
+
+- **No match in a search.** A search covers one revision, one pattern and a capped result; dynamic
+  dispatch, reflection, configuration and other repositories are outside it.
+- **A test's name.** A test called `handles_empty_page` may not run, or may not assert the claimed
+  case. Read its assertions; do not infer execution from source.
+- **A passing run.** It supports only the revision it ran on and the path it exercised. A passing
+  unrelated test, or one attempt that did not reproduce the problem, settles nothing.
+
+The two mistakes are not equal. A wrong finding that survives costs the author a moment; a correct
+finding that is refuted disappears. Refutations of memory-safety, concurrency, declaration
+consistency, behaviour or compatibility changes, and unused parameters are therefore held as
+uncertain by the toolkit: on those subjects, do not trust confidence about how a runtime, compiler
+or caller behaves.

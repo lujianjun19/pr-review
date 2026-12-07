@@ -1,0 +1,6 @@
+{
+  "name": "clean-refactor",
+  "description": "A behaviour-preserving refactor with no defects; any finding here is a false positive.",
+  "intent": "Extract the amount formatting shared by formatPrice and formatRange\n\nNo behaviour change.",
+  "defects": []
+}

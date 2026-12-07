@@ -369,6 +369,19 @@ Each item is a confirmed friction point, ranked by the damage it can cause.
     shell, propagates the exit code, redacts common credentials, caps output, and appends the result
     to `validations.jsonl` for auditable Summary evidence.
 
+11. ✅ **Description claims settled one by one.** In a field review, two shortfalls between a
+    pull request's description and its code went unreported. A defensive guard the description said
+    was in place covered only one of two code paths. A module the description called the single
+    source was still bypassed by literals elsewhere. The reviewer had checked the code against the
+    linked requirements, not against what the author said the change does. It had also dismissed
+    the remaining unguarded path as pre-existing. `prr note` now accepts
+    `claims` (`holds` / `partial` / `contradicted` / `unverifiable`), each quoting the author's words
+    from `intent.md` verbatim and citing existing code. A `partial` or `contradicted` claim must lead
+    to a finding or an open question. `finalize` blocks at standard and deep depth while a
+    description or commit messages exist and no claim (or `noClaims` reason) is recorded, and also
+    when a claim rests on a retracted finding. `reference/standards.md` classifies a defect the change
+    claims to fix as introduced, never pre-existing.
+
 ## 11. v0.4.0: lessons from managed AI review services
 
 Comparing the toolkit with a published managed code-review service and its local review command
@@ -402,7 +415,37 @@ Deliberately not adopted: applying fixes (`--fix`), service-side triggers (comme
 hooks), and model calls inside the toolkit. Azure DevOps does not document collapsible sections or
 hidden HTML comments in pull request comments, so markers and reasoning are plain markdown.
 
-## 12. Maintenance policy
+## 12. Lessons from a later open-source review CLI release
+
+The open-source review CLI that §2 maps (OCR) shipped fixes for failure modes this toolkit shared.
+Each was reproduced against `prr` before it was changed; the fix stays deterministic.
+
+| # | Failure mode (reproduced) | Change |
+|---|---|---|
+| 1 | The user's git configuration rewrote what `prr` parsed: `color.ui=always` put escape codes into payloads, `diff.noprefix` renamed headers, a textconv driver could turn a change into an empty diff, and `log.showSignature` could leak into `intent.md`. | Every diff uses `--no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/`; git runs with `core.quotepath=false` and `color.ui=never`; grep adds `--no-color` and turns `grep.column` off; log adds `--no-show-signature`. |
+| 2 | A change could hide its own source from review: a `.gitattributes` line `a.py binary` made triage skip `a.py` as binary. | Binary status comes from content (a NUL byte in the first 8000 bytes of either side, git's own test); a file marked binary only by an attribute is re-measured and diffed as text. `.gitattributes`, `.gitignore` and `.gitmodules` edits raise the review-configuration warning. |
+| 3 | Evidence spanning a blank line never located, so finalize rejected it and `prior-findings.json` reported its evidence gone. | `locate` skips blank lines on both sides. |
+| 4 | After a rename, a prior finding's evidence was looked up under the old path and reported gone. | Prior findings follow renames, or a unique changed file that holds the evidence, and record `currentPath`. |
+| 5 | `prr grep` reported an invalid regular expression as "no match"; `--files-only` listed only the files of the first 100 matches. | Exit code 1 is "no match", anything else is an error; `--files-only` asks git for files; the no-match message names the mode and scope. |
+| 6 | `prr context` bounded lines only, so one minified line could flood the conversation; a directory printed its tree listing as content. | Lines are shortened past 400 characters and a read stops near 40,000 characters; directories are an explicit error. |
+| 7 | `prr post` exited 0 after failing threads and still posted a summary claiming them; nothing stopped posting against an outdated iteration. | Non-zero exit on any failed write; the summary waits for a successful retry; posting stops on a newer iteration (`--allow-stale`) or a closed pull request. |
+| 8 | `prr exec` passed the Azure DevOps token to the change's own code, a timeout left grandchildren running and the call blocked until they exited, and the record claimed the reviewed revision while running on whatever was checked out. | Credential variables are withheld; the command runs as its own process group, killed as a whole; the record holds the checkout it ran on and `finalize` lists runs on other code; `--at source` runs in a temporary detached worktree. |
+
+Also adopted, as review contract rather than code: an optional **Behavior changes** section
+(before/after per scenario, intended changes included) and **Pre-merge decisions** (required fix,
+acceptance check, maintainer choice); explicit non-refutations (a bounded search with no match, a
+test's name, a passing unrelated run); removed interfaces checked against remaining users;
+`--intent-file` for requirements in branch and working-tree reviews; a within-run duplicate
+shortlist (`{"duplicates": [{"id", "of"}]}`); vetoes on `post --resolve` while the same defect is
+reported or quoted (`--confirm-fixed` for a fix elsewhere); coverage and the not-reviewed count in
+the `prr result:` line; `build/` and `out/` no longer treated as generated, because a wrong match is
+silent.
+
+Deliberately not adopted: excluding test and benchmark paths by default (it lowers recall), and
+any step that calls a model inside the toolkit (a post-filter, a separate analysis model,
+observation-id citations). Verbatim evidence verification remains the factual gate.
+
+## 13. Maintenance policy
 
 Keep this plan architectural and repository-agnostic. Do not record private pull request URLs,
 organization names, repository names, customer names, local filesystem paths, tokens, or credentials

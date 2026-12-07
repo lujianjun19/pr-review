@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { AdoClient } from "../ado/client.ts";
 import { getCredential } from "../ado/auth.ts";
 import { parsePrUrl, parseRemoteUrl, remoteUrlFor, webUrlFor } from "../ado/url.ts";
@@ -14,15 +16,26 @@ import {
   repoRoot,
   revParse,
   currentBranch,
+  diffIdentity,
+  fileDiff,
   showFile,
 } from "../core/git.ts";
-import { triage } from "../core/triage.ts";
+import { estimateTokens, triage } from "../core/triage.ts";
+import { summarizeStatuses } from "../core/checks.ts";
 import { batchOptionsFor, buildBatches } from "../core/batch.ts";
 import { renderPayload } from "../core/payload.ts";
 import { loadRules } from "../core/rules.ts";
 import { collapseGeneratedDuplicates } from "../core/generated.ts";
 import { RunStore, runDirFor } from "../core/store.ts";
-import { intentExcerpt, renderIntent, type ChangeIntent, type WorkItemIntent } from "../core/intent.ts";
+import {
+  descriptionState,
+  hasAuthoredClaims,
+  intentExcerpt,
+  renderIntent,
+  REQUIREMENTS_CAP,
+  type ChangeIntent,
+  type WorkItemIntent,
+} from "../core/intent.ts";
 import {
   instructionFiles,
   isReviewConfiguration,
@@ -31,6 +44,7 @@ import {
   type GuidanceRef,
 } from "../core/guidance.ts";
 import { collectPriorFindings, isOpenThreadStatus } from "../core/priorFindings.ts";
+import { claimsCheckRequired } from "../core/claims.ts";
 import { computeRiskTier } from "../core/riskTier.ts";
 import type {
   ChangedFile,
@@ -60,12 +74,33 @@ export interface PrepareArgs {
   reset?: boolean;
   /** Review thoroughness; standard when absent. */
   depth?: ReviewDepth;
+  /** Markdown file with requirements or acceptance criteria to review against. */
+  intentFile?: string;
 }
 
 export const DEPTHS: ReviewDepth[] = ["quick", "standard", "deep"];
 
 /** Most linked work items whose text is pulled into the intent document. */
 const MAX_WORK_ITEMS = 10;
+
+/** Reads a requirements file for `--intent-file`, refusing one too large to stay focused. */
+async function readRequirements(file: string): Promise<{ source: string; text: string }> {
+  const path = resolve(process.cwd(), file);
+  let text: string;
+  try {
+    text = (await readFile(path, "utf8")).replace(/^\uFEFF/, "").trim();
+  } catch (err) {
+    throw new Error(`--intent-file: cannot read ${file}: ${(err as Error).message}`);
+  }
+  if (!text) throw new Error(`--intent-file: ${file} is empty.`);
+  if (text.length > REQUIREMENTS_CAP) {
+    throw new Error(
+      `--intent-file: ${file} has ${text.length} characters; keep it to the requirements of this ` +
+        `change (at most ${REQUIREMENTS_CAP}).`,
+    );
+  }
+  return { source: basename(path), text };
+}
 
 /** Resolves the pull request coordinates from a URL, or from origin plus a bare number. */
 async function resolveTarget(
@@ -333,6 +368,15 @@ export async function prepare(args: PrepareArgs): Promise<string> {
   const scope = isLocal
     ? await prepareLocalScope(args, root)
     : await prepareAdoScope(args, root);
+  if (args.intentFile) {
+    // Branch and working-tree reviews have no description to review against;
+    // a requirements file supplies one. It is the reviewer's own input, read
+    // from the local filesystem, never from the change under review.
+    scope.intent = {
+      ...(scope.intent ?? { title: scope.meta.title }),
+      requirements: await readRequirements(args.intentFile),
+    };
+  }
 
   // Review configuration comes from the base revision for every scope: a change
   // under review must not be able to rewrite the rules it is reviewed against.
@@ -363,6 +407,15 @@ export async function prepare(args: PrepareArgs): Promise<string> {
   });
 
   const reviewPaths = files.filter((f) => f.decision === "review").map((f) => f.path);
+  // Each reviewable diff is read once: the payload shows it and its identity
+  // decides whether a verdict recorded against it still holds.
+  const diffs = new Map<string, string>();
+  for (const path of reviewPaths) {
+    diffs.set(path, await fileDiff(root, scope.meta.baseSHA, scope.meta.sourceSHA, path));
+  }
+  files = files.map((f) =>
+    diffs.has(f.path) ? { ...f, diffHash: diffIdentity(diffs.get(f.path)!) } : f,
+  );
   const baseTree = await listTree(root, scope.meta.baseSHA);
   const guidanceContents = new Map<string, string>();
   // Path-scoped instruction files declare their reach in front matter, so they
@@ -378,8 +431,17 @@ export async function prepare(args: PrepareArgs): Promise<string> {
   }
   const configChanges = files.filter((f) => isReviewConfiguration(f.path)).map((f) => f.path);
 
-  const priorFindings = await collectPriorFindings(scope.threads, (path) =>
-    showFile(root, scope.meta.sourceSHA, path),
+  const priorFindings = await collectPriorFindings(
+    scope.threads,
+    (path) => showFile(root, scope.meta.sourceSHA, path),
+    {
+      renames: new Map(
+        files.flatMap((f) => (f.oldPath && f.oldPath !== f.path ? [[f.oldPath, f.path] as const] : [])),
+      ),
+      changedPaths: files
+        .filter((f) => f.status !== "delete" && !f.binary && f.category !== "secret")
+        .map((f) => f.path),
+    },
   );
   const riskTier = computeRiskTier(files, rules.alwaysHuman);
 
@@ -392,11 +454,12 @@ export async function prepare(args: PrepareArgs): Promise<string> {
     ...(rules.sources.length > 0 ? { ruleSources: rules.sources } : {}),
     ...(rules.maxLowFindings !== undefined ? { limits: { maxLowFindings: rules.maxLowFindings } } : {}),
     ...(guidanceRefs.length > 0 ? { guidanceFiles: guidanceRefs.map((ref) => ref.path) } : {}),
+    ...(scope.intent && hasAuthoredClaims(scope.intent) ? { intentClaims: true } : {}),
   };
 
   const store = await RunStore.create(meta);
-  const carried = await store.carriedProgress();
   if (args.reset) await store.resetProgress();
+  const carried = await store.reconcileProgress(files, batches);
 
   if (scope.pullRequest) await store.writePullRequest(scope.pullRequest);
   if (scope.policies) await store.writePolicies(scope.policies);
@@ -423,9 +486,15 @@ export async function prepare(args: PrepareArgs): Promise<string> {
       ...(intentDoc ? { intent: intentExcerpt(intentDoc) } : {}),
       guidance: { refs: guidanceRefs, contents: guidanceContents },
       priorFindings,
+      diffs,
+      batches,
     });
     await store.writePayload(batch.payload, content);
+    // What the reviewer will actually read: summaries can make a payload far
+    // smaller than the diff-based estimate the batch was sized with.
+    batch.estTokens = estimateTokens(content);
   }
+  await store.writeBatches(batches);
 
   return formatSummary({
     meta,
@@ -433,7 +502,7 @@ export async function prepare(args: PrepareArgs): Promise<string> {
     batches,
     threadCount: scope.threads.length,
     credSource: scope.credentialSource,
-    carried: args.reset ? 0 : carried,
+    carried,
     ruleSources: rules.sources,
     policies: scope.policies,
     builds: scope.builds,
@@ -465,7 +534,7 @@ interface SummaryInput {
   batches: ReturnType<typeof buildBatches>;
   threadCount: number;
   credSource: string;
-  carried: number;
+  carried: { kept: number; dropped: number };
   ruleSources: string[];
   policies?: OptionalEvidence<PolicyEvaluation>;
   builds?: OptionalEvidence<PullRequestStatus>;
@@ -523,16 +592,24 @@ function formatSummary(input: SummaryInput): string {
   if (input.intent) {
     const items = input.intent.workItems;
     const parts = [
-      input.intent.description !== undefined
-        ? input.intent.description.trim()
-          ? "description"
-          : "empty description"
-        : undefined,
+      {
+        absent: undefined,
+        empty: "empty description",
+        template: "unfilled description template",
+        text: "description",
+      }[descriptionState(input.intent.description)],
       items ? `${items.length} work item(s)` : undefined,
       input.intent.workItemsError ? "work items unavailable" : undefined,
       input.intent.commits ? `${input.intent.commits.length} commit message(s)` : undefined,
+      input.intent.requirements ? `requirements from ${input.intent.requirements.source}` : undefined,
     ].filter(Boolean);
     lines.push(`  intent: ${parts.join(", ") || "title only"} (intent.md)`);
+    if (claimsCheckRequired(meta)) {
+      lines.push(
+        "  claims: check each concrete claim of the description against the code before finalize " +
+          '({"claims": [...]} or {"noClaims": "reason"})',
+      );
+    }
   }
   if (input.guidance.length > 0) {
     lines.push(`  guidance: ${input.guidance.map((ref) => ref.path).join(", ")} (guidance.md, base revision)`);
@@ -540,7 +617,8 @@ function formatSummary(input: SummaryInput): string {
   if (input.configChanges.length > 0) {
     lines.push(
       `  WARNING: this change edits review configuration (${input.configChanges.join(", ")}); ` +
-        "the base revision copy was applied. Review the edit itself as a finding candidate.",
+        "rules and guidance come from the base revision and binary status from file content, " +
+        "so the edit cannot exempt this change from review. Review the edit itself as a finding candidate.",
     );
   }
   if (input.priorFindings.length > 0) {
@@ -554,7 +632,15 @@ function formatSummary(input: SummaryInput): string {
   }
   if (meta.scope === "ado-pr") {
     lines.push(`  policies: ${evidenceSummary(policies)}`);
-    lines.push(`  PR statuses/builds: ${evidenceSummary(builds)}`);
+    lines.push(
+      `  PR statuses/builds: ${
+        !builds
+          ? "not applicable"
+          : builds.available
+            ? summarizeStatuses(builds.items)
+            : `unavailable (${builds.error ?? "request failed"})`
+      }`,
+    );
   }
 
   lines.push("");
@@ -567,10 +653,16 @@ function formatSummary(input: SummaryInput): string {
   }
   lines.push("");
   lines.push(`run dir: ${meta.runDir}`);
-  if (carried > 0) {
+  if (carried.kept > 0) {
     lines.push(
-      `carried over: ${carried} verdict(s) from an earlier pass over this revision ` +
+      `carried over: ${carried.kept} verdict(s) from an earlier pass whose diff is unchanged ` +
         `(re-run with --reset to start clean)`,
+    );
+  }
+  if (carried.dropped > 0) {
+    lines.push(
+      `discarded: ${carried.dropped} earlier verdict(s) whose file changed or left the review ` +
+        `scope; review those files again`,
     );
   }
   lines.push(`next: read ${meta.runDir}/payload/b01.md`);

@@ -30,17 +30,21 @@ export function locate(content: string, evidence: string): Location | "ambiguous
 
   const lines = content.split("\n");
   const normalized = lines.map(normalize);
+  // Blank lines are skipped on both sides. The excerpt drops them, so the file
+  // must too: otherwise a quote that spans a blank line could never match,
+  // and a finding quoting a whole block would be rejected as invented.
+  const text = normalized.flatMap((line, i) => (line.length > 0 ? [{ line: i + 1, value: line }] : []));
   const matches: Location[] = [];
 
-  for (let i = 0; i + needle.length <= normalized.length; i++) {
+  for (let i = 0; i + needle.length <= text.length; i++) {
     let ok = true;
     for (let j = 0; j < needle.length; j++) {
-      if (normalized[i + j] !== needle[j]) {
+      if (text[i + j].value !== needle[j]) {
         ok = false;
         break;
       }
     }
-    if (ok) matches.push({ startLine: i + 1, endLine: i + needle.length });
+    if (ok) matches.push({ startLine: text[i].line, endLine: text[i + needle.length - 1].line });
   }
 
   if (matches.length === 1) return matches[0];

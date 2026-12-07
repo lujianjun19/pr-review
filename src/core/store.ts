@@ -6,6 +6,7 @@ import { run } from "../util/proc.ts";
 import type {
   Batch,
   ChangedFile,
+  ClaimLedger,
   FileVerdict,
   Finding,
   PriorFinding,
@@ -122,6 +123,27 @@ async function readJsonl<T>(path: string): Promise<T[]> {
     .split("\n")
     .filter((line) => line.trim().length > 0)
     .map((line) => JSON.parse(line) as T);
+}
+
+/**
+ * Latest verdict per path that still applies to the prepared diff.
+ *
+ * A verdict recorded against a different diff identity is ignored, so a file
+ * whose change was never read cannot count as covered. Files prepared before
+ * diff identities existed carry no hash and fall back to the latest verdict.
+ */
+export function currentVerdicts(
+  files: ChangedFile[],
+  verdicts: FileVerdict[],
+): Map<string, FileVerdict> {
+  const hashOf = new Map(files.map((f) => [f.path, f.diffHash]));
+  const latest = new Map<string, FileVerdict>();
+  for (const verdict of verdicts) {
+    const expected = hashOf.get(verdict.path);
+    if (expected !== undefined && verdict.diffHash !== expected) continue;
+    latest.set(verdict.path, verdict);
+  }
+  return latest;
 }
 
 /** Filesystem-backed state for one review run. */
@@ -249,10 +271,51 @@ export class RunStore {
     await writeFile(this.path("findings.jsonl"), findings.length ? `${lines}\n` : "", "utf8");
   }
 
-  /** Number of verdicts already recorded for this revision. */
-  async carriedProgress(): Promise<number> {
+  readClaims(): Promise<ClaimLedger> {
+    return readJson<ClaimLedger>(this.path("claims.json"), { claims: [] });
+  }
+
+  writeClaims(ledger: ClaimLedger): Promise<void> {
+    return writeJson(this.path("claims.json"), ledger);
+  }
+
+  /**
+   * Keeps recorded verdicts only where they still describe the prepared diff.
+   *
+   * Re-running `prepare` on the same run directory is normally a resume, but
+   * the run is keyed by the source revision alone: the base can move, the scope
+   * can narrow with --since, and a working tree changes without any revision
+   * changing at all. A verdict carries over only when its file is still
+   * reviewable and its diff identity is unchanged; anything else must be read
+   * again. Findings are kept: finalize re-verifies them against the revision.
+   */
+  async reconcileProgress(
+    files: ChangedFile[],
+    batches: Batch[],
+  ): Promise<{ kept: number; dropped: number }> {
     const verdicts = await this.readVerdicts();
-    return new Set(verdicts.map((v) => v.path)).size;
+    if (verdicts.length === 0) return { kept: 0, dropped: 0 };
+    const byPath = new Map(files.map((f) => [f.path, f]));
+    const batchOf = new Map(batches.flatMap((b) => b.files.map((path) => [path, b.id] as const)));
+    const keptPaths = new Set<string>();
+    const allPaths = new Set<string>();
+    const kept: FileVerdict[] = [];
+    for (const verdict of verdicts) {
+      allPaths.add(verdict.path);
+      const file = byPath.get(verdict.path);
+      if (
+        file?.decision !== "review" ||
+        file.diffHash === undefined ||
+        verdict.diffHash !== file.diffHash
+      ) {
+        continue;
+      }
+      keptPaths.add(verdict.path);
+      kept.push({ ...verdict, batch: batchOf.get(verdict.path) ?? verdict.batch });
+    }
+    const lines = kept.map((v) => JSON.stringify(v)).join("\n");
+    await writeFile(this.path("verdicts.jsonl"), kept.length ? `${lines}\n` : "", "utf8");
+    return { kept: keptPaths.size, dropped: allPaths.size - keptPaths.size };
   }
 
   /**
@@ -265,5 +328,6 @@ export class RunStore {
   async resetProgress(): Promise<void> {
     await writeFile(this.path("verdicts.jsonl"), "", "utf8");
     await writeFile(this.path("findings.jsonl"), "", "utf8");
+    await writeJson(this.path("claims.json"), { claims: [] });
   }
 }

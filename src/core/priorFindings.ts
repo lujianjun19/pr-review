@@ -76,28 +76,57 @@ export function stripMarkers(body: string): string {
  * refactor that kept the defect. It tells the reviewer which threads to look
  * at first; resolving one remains a judgement and a gated write.
  */
+export interface PriorFindingOptions {
+  /** Old path to new path for files the current diff renames. */
+  renames?: Map<string, string>;
+  /** Changed files at the new revision, searched when a thread's file is gone. */
+  changedPaths?: string[];
+}
+
 export async function collectPriorFindings(
   threads: ReviewThread[],
   readFile: (path: string) => Promise<string>,
+  opts: PriorFindingOptions = {},
 ): Promise<PriorFinding[]> {
   const out: PriorFinding[] = [];
   const cache = new Map<string, string>();
+  const read = async (path: string): Promise<string> => {
+    if (!cache.has(path)) cache.set(path, await readFile(path));
+    return cache.get(path)!;
+  };
   for (const thread of threads) {
     if (thread.isDeleted || thread.comments.length === 0) continue;
     const marker = parseFindingMarker(thread.comments[0].body);
     if (!marker) continue;
 
     let evidenceStillPresent: boolean | null = null;
+    let currentPath: string | undefined;
     if (thread.path && marker.evidence) {
-      if (!cache.has(thread.path)) cache.set(thread.path, await readFile(thread.path));
-      const content = cache.get(thread.path)!;
-      evidenceStillPresent = content ? locate(content, marker.evidence) !== undefined : false;
+      // A file renamed since the thread was posted keeps its defect under the
+      // new name. Checking only the old name would report the evidence gone
+      // and invite resolving a finding nobody fixed.
+      const mapped = opts.renames?.get(thread.path) ?? thread.path;
+      const content = await read(mapped);
+      if (content) {
+        evidenceStillPresent = locate(content, marker.evidence) !== undefined;
+        if (mapped !== thread.path) currentPath = mapped;
+      } else {
+        const holders: string[] = [];
+        for (const path of opts.changedPaths ?? []) {
+          if (path === mapped) continue;
+          const other = await read(path);
+          if (other && locate(other, marker.evidence) !== undefined) holders.push(path);
+        }
+        evidenceStillPresent = holders.length > 0;
+        if (holders.length === 1) currentPath = holders[0];
+      }
     }
 
     out.push({
       threadId: thread.id,
       findingId: marker.id,
       ...(thread.path ? { path: thread.path } : {}),
+      ...(currentPath ? { currentPath } : {}),
       ...(thread.line !== undefined ? { line: thread.line } : {}),
       status: thread.status,
       ...(marker.severity ? { severity: marker.severity } : {}),

@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 
+// src/commands/prepare.ts
+import { readFile as readFile4 } from "node:fs/promises";
+import { basename, resolve } from "node:path";
+
 // src/util/proc.ts
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -34,6 +38,26 @@ async function run(cmd, args, opts = {}) {
       `${cmd} ${args.join(" ")} failed: ${stderr || e.message}`,
       stderr,
       code
+    );
+  }
+}
+async function runBytes(cmd, args, opts = {}) {
+  try {
+    const { stdout } = await execFileAsync(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env ? { ...process.env, ...opts.env } : process.env,
+      maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024,
+      encoding: "buffer"
+    });
+    return stdout;
+  } catch (err) {
+    if (opts.allowFailure) return Buffer.alloc(0);
+    const e = err;
+    const stderr = (e.stderr ?? "").toString().trim();
+    throw new ProcError(
+      `${cmd} ${args.join(" ")} failed: ${stderr || e.message}`,
+      stderr,
+      typeof e.code === "number" ? e.code : null
     );
   }
 }
@@ -310,11 +334,22 @@ function webUrlFor(target, prId) {
 }
 
 // src/core/git.ts
-import { readFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 var WORKTREE = "WORKTREE";
 function isWorktree(rev) {
   return rev === WORKTREE;
+}
+var PLAIN = ["-c", "core.quotepath=false", "-c", "color.ui=never"];
+var PLAIN_DIFF = ["--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
+function diffArgs(...rest) {
+  return [...PLAIN, "diff", ...PLAIN_DIFF, ...rest];
+}
+var SNIFF_BYTES = 8e3;
+function looksBinary(content) {
+  return content.subarray(0, SNIFF_BYTES).includes(0);
 }
 async function repoRoot(cwd) {
   return run("git", ["rev-parse", "--show-toplevel"], { cwd });
@@ -380,9 +415,9 @@ var STATUS_MAP = {
   T: "edit"
 };
 async function listChanges(cwd, base, head) {
-  const range = isWorktree(head) ? [base] : [base, head];
-  const numstatOut = await run("git", ["diff", "-M", "--numstat", "-z", ...range], { cwd });
-  const nameStatusOut = await run("git", ["diff", "-M", "--name-status", "-z", ...range], {
+  const range2 = isWorktree(head) ? [base] : [base, head];
+  const numstatOut = await run("git", diffArgs("-M", "--numstat", "-z", ...range2), { cwd });
+  const nameStatusOut = await run("git", diffArgs("-M", "--name-status", "-z", ...range2), {
     cwd
   });
   const statusByPath = /* @__PURE__ */ new Map();
@@ -423,8 +458,98 @@ async function listChanges(cwd, base, head) {
       binary
     });
   }
-  if (isWorktree(head)) changes.push(...await listUntracked(cwd));
-  return changes;
+  if (isWorktree(head)) {
+    const deleted = new Map(
+      changes.flatMap((c, i) => c.status === "delete" ? [[c.path, i]] : [])
+    );
+    const drop = /* @__PURE__ */ new Set();
+    for (const untracked of await listUntracked(cwd)) {
+      const index = deleted.get(untracked.path);
+      if (index === void 0) {
+        changes.push(untracked);
+        continue;
+      }
+      const recreated = await recreatedNumstat(cwd, base, untracked.path);
+      if (recreated) changes[index] = recreated;
+      else drop.add(index);
+    }
+    return measureForcedBinaries(
+      cwd,
+      base,
+      head,
+      changes.filter((_, i) => !drop.has(i))
+    );
+  }
+  return measureForcedBinaries(cwd, base, head, changes);
+}
+async function contentAt(cwd, rev, path) {
+  if (isWorktree(rev)) {
+    try {
+      const handle = await open(join(cwd, path), "r");
+      try {
+        const buffer = Buffer.alloc(SNIFF_BYTES);
+        const { bytesRead } = await handle.read(buffer, 0, SNIFF_BYTES, 0);
+        return buffer.subarray(0, bytesRead);
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return void 0;
+    }
+  }
+  const type = await run("git", ["cat-file", "-t", `${rev}:${path}`], { cwd, allowFailure: true });
+  if (type !== "blob") return void 0;
+  try {
+    return await runBytes("git", ["cat-file", "blob", `${rev}:${path}`], { cwd });
+  } catch {
+    return Buffer.from([0]);
+  }
+}
+async function sideContent(cwd, rev, path) {
+  if (isWorktree(rev)) {
+    try {
+      return await readFile(join(cwd, path));
+    } catch {
+      return Buffer.alloc(0);
+    }
+  }
+  return runBytes("git", ["cat-file", "blob", `${rev}:${path}`], { cwd, allowFailure: true });
+}
+async function measureForcedBinaries(cwd, base, head, changes) {
+  const out = [];
+  for (const change of changes) {
+    if (!change.binary) {
+      out.push(change);
+      continue;
+    }
+    const before = await contentAt(cwd, base, change.oldPath ?? change.path);
+    const after = await contentAt(cwd, head, change.path);
+    if (before && looksBinary(before) || after && looksBinary(after)) {
+      out.push(change);
+      continue;
+    }
+    const counts = await textNumstat(cwd, base, head, change);
+    out.push({ ...change, binary: false, adds: counts.adds, dels: counts.dels });
+  }
+  return out;
+}
+async function textNumstat(cwd, base, head, change) {
+  const dir = await mkdtemp(join(tmpdir(), "prr-text-"));
+  try {
+    const before = join(dir, "before");
+    const after = join(dir, "after");
+    await writeFile(before, await sideContent(cwd, base, change.oldPath ?? change.path));
+    await writeFile(after, await sideContent(cwd, head, change.path));
+    const numstat = await run("git", diffArgs("--no-index", "--text", "--numstat", "--", before, after), {
+      cwd,
+      allowFailure: true,
+      okExitCodes: [1]
+    });
+    const [adds, dels] = (numstat.split("\n")[0] ?? "").split("	");
+    return { adds: Number.parseInt(adds ?? "", 10) || 0, dels: Number.parseInt(dels ?? "", 10) || 0 };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 async function listUntracked(cwd) {
   const out = await run("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
@@ -436,7 +561,7 @@ async function listUntracked(cwd) {
   for (const path of paths) {
     const numstat = await run(
       "git",
-      ["diff", "--no-index", "--numstat", "--", "/dev/null", path],
+      diffArgs("--no-index", "--numstat", "--", "/dev/null", path),
       { cwd, allowFailure: true, okExitCodes: [1] }
     );
     const [adds, dels] = (numstat.split("\n")[0] ?? "").split("	");
@@ -451,25 +576,119 @@ async function listUntracked(cwd) {
   }
   return changes;
 }
-async function fileDiff(cwd, base, head, path, context2 = 3) {
+async function withBaseCopy(cwd, base, path, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "prr-base-"));
+  const copy = join(dir, "base");
+  try {
+    await writeFile(copy, await runBytes("git", ["cat-file", "blob", `${base}:${path}`], { cwd }));
+    return await fn(copy);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+async function recreatedNumstat(cwd, base, path) {
+  const numstat = await withBaseCopy(
+    cwd,
+    base,
+    path,
+    (copy) => run("git", diffArgs("--no-index", "--numstat", "--", copy, path), {
+      cwd,
+      allowFailure: true,
+      okExitCodes: [1]
+    })
+  );
+  if (!numstat) return void 0;
+  const [adds, dels] = (numstat.split("\n")[0] ?? "").split("	");
+  const binary = adds === "-" || dels === "-";
+  return {
+    path,
+    status: "edit",
+    adds: binary ? 0 : Number.parseInt(adds ?? "", 10) || 0,
+    dels: binary ? 0 : Number.parseInt(dels ?? "", 10) || 0,
+    binary
+  };
+}
+async function recreatedDiff(cwd, base, path, context) {
+  const raw = await withBaseCopy(
+    cwd,
+    base,
+    path,
+    (copy) => run("git", diffArgs("--no-index", "--text", `--unified=${context}`, "--", copy, path), {
+      cwd,
+      allowFailure: true,
+      okExitCodes: [1]
+    })
+  );
+  const body = raw.search(/^(@@|Binary files )/m);
+  if (body < 0) return "";
+  return [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, raw.slice(body)].join(
+    "\n"
+  );
+}
+async function isUntracked(cwd, path) {
+  const out = await run("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", path], {
+    cwd,
+    allowFailure: true
+  });
+  return splitZ(out).includes(path);
+}
+async function fileDiff(cwd, base, head, path, context = 3) {
   if (isWorktree(head)) {
     const tracked = await run(
       "git",
-      ["diff", "-M", `--unified=${context2}`, base, "--", path],
+      diffArgs("-M", "--text", `--unified=${context}`, base, "--", path),
       { cwd, allowFailure: true }
     );
-    if (tracked) return tracked;
+    if (tracked) {
+      if (/^deleted file mode /m.test(tracked) && await isUntracked(cwd, path)) {
+        return recreatedDiff(cwd, base, path, context);
+      }
+      return tracked;
+    }
     return run(
       "git",
-      ["diff", "--no-index", `--unified=${context2}`, "--", "/dev/null", path],
+      diffArgs("--no-index", "--text", `--unified=${context}`, "--", "/dev/null", path),
       { cwd, allowFailure: true, okExitCodes: [1] }
     );
   }
   return run(
     "git",
-    ["diff", "-M", `--unified=${context2}`, base, head, "--", path],
+    diffArgs("-M", "--text", `--unified=${context}`, base, head, "--", path),
     { cwd, allowFailure: true }
   );
+}
+function diffIdentity(diff) {
+  const body = diff.search(/^(@@|Binary files )/m);
+  return createHash("sha256").update(body < 0 ? diff : diff.slice(body)).digest("hex").slice(0, 16);
+}
+async function worktreeDrift(cwd, base, files) {
+  const now = await listChanges(cwd, base, WORKTREE);
+  const nowPaths = new Set(now.map((c) => c.path));
+  const thenPaths = new Set(files.map((f) => f.path));
+  const changed = [];
+  for (const file of files) {
+    if (file.decision !== "review" || file.diffHash === void 0 || !nowPaths.has(file.path)) {
+      continue;
+    }
+    const diff = await fileDiff(cwd, base, WORKTREE, file.path);
+    if (diffIdentity(diff) !== file.diffHash) changed.push(file.path);
+  }
+  return {
+    added: [...nowPaths].filter((path) => !thenPaths.has(path)),
+    removed: [...thenPaths].filter((path) => !nowPaths.has(path)),
+    changed
+  };
+}
+async function pathKind(cwd, rev, path) {
+  if (isWorktree(rev)) {
+    try {
+      return (await stat(join(cwd, path))).isDirectory() ? "directory" : "file";
+    } catch {
+      return "missing";
+    }
+  }
+  const type = await run("git", ["cat-file", "-t", `${rev}:${path}`], { cwd, allowFailure: true });
+  return type === "tree" ? "directory" : type === "blob" ? "file" : "missing";
 }
 async function showFile(cwd, sha, path) {
   if (isWorktree(sha)) {
@@ -479,7 +698,7 @@ async function showFile(cwd, sha, path) {
       return "";
     }
   }
-  return run("git", ["show", `${sha}:${path}`], { cwd, allowFailure: true });
+  return run("git", [...PLAIN, "show", "--no-textconv", `${sha}:${path}`], { cwd, allowFailure: true });
 }
 function parseGrepOutput(sha, out) {
   if (!out) return [];
@@ -503,12 +722,71 @@ function parseGrepOutput(sha, out) {
   return matches;
 }
 async function grepAtRev(cwd, sha, pattern, opts) {
-  const args = ["grep", "-I", "-n", opts.regex ? "-E" : "-F", "-e", pattern];
+  const { out, sniff } = await runGrep(cwd, sha, pattern, opts, ["-n"]);
+  let matches = parseGrepOutput(isWorktree(sha) ? "" : sha, out);
+  if (sniff) {
+    const text = await textPaths(cwd, sha, [...new Set(matches.map((m) => m.path))]);
+    matches = matches.filter((m) => text.has(m.path));
+  }
+  return { matches: matches.slice(0, opts.max), truncated: matches.length > opts.max };
+}
+async function grepFilesAtRev(cwd, sha, pattern, opts) {
+  const { out, sniff } = await runGrep(cwd, sha, pattern, opts, ["-l", "-z"]);
+  const prefix = isWorktree(sha) ? "" : `${sha}:`;
+  let files = splitZ(out).map((p) => prefix && p.startsWith(prefix) ? p.slice(prefix.length) : p);
+  if (sniff) {
+    const text = await textPaths(cwd, sha, files);
+    files = files.filter((path) => text.has(path));
+  }
+  return { files: files.slice(0, opts.max), truncated: files.length > opts.max };
+}
+async function textPaths(cwd, rev, paths) {
+  const text = /* @__PURE__ */ new Set();
+  for (const path of paths) {
+    const content = await contentAt(cwd, rev, path);
+    if (content && !looksBinary(content)) text.add(path);
+  }
+  return text;
+}
+var attributeFree = /* @__PURE__ */ new Map();
+function withoutTreeAttributes(cwd) {
+  let probe = attributeFree.get(cwd);
+  if (!probe) {
+    probe = (async () => {
+      const empty = await run("git", ["hash-object", "-t", "tree", "/dev/null"], { cwd, allowFailure: true });
+      if (!empty) return [];
+      const option = `--attr-source=${empty}`;
+      const ok = await run("git", [option, "rev-parse", "--git-dir"], { cwd, allowFailure: true });
+      return ok ? [option] : [];
+    })();
+    attributeFree.set(cwd, probe);
+  }
+  return probe;
+}
+async function runGrep(cwd, sha, pattern, opts, mode) {
+  const attributes = await withoutTreeAttributes(cwd);
+  const sniff = attributes.length === 0;
+  const args = [
+    ...attributes,
+    ...PLAIN,
+    "-c",
+    "grep.column=false",
+    "grep",
+    "--no-color",
+    sniff ? "-a" : "-I",
+    ...mode
+  ];
+  args.push(opts.regex ? "-E" : "-F", "-e", pattern);
   if (!isWorktree(sha)) args.push(sha);
   if (opts.pathspec && opts.pathspec.length > 0) args.push("--", ...opts.pathspec);
-  const out = await run("git", args, { cwd, allowFailure: true });
-  const matches = parseGrepOutput(isWorktree(sha) ? "" : sha, out);
-  return { matches: matches.slice(0, opts.max), truncated: matches.length > opts.max };
+  try {
+    return { out: await run("git", args, { cwd, okExitCodes: [1] }), sniff };
+  } catch (err) {
+    const detail = err instanceof ProcError && err.stderr ? err.stderr.split("\n")[0] : err.message;
+    throw new Error(
+      `search failed, so nothing can be concluded from it: ${detail}` + (opts.regex ? " (the pattern is an extended regular expression)" : "")
+    );
+  }
 }
 async function listTree(cwd, rev) {
   const out = await run("git", ["ls-tree", "-r", "--name-only", "-z", rev], {
@@ -520,7 +798,9 @@ async function listTree(cwd, rev) {
 async function commitMessages(cwd, base, head, max = 30) {
   const out = await run(
     "git",
-    ["log", `--max-count=${max}`, "--format=%B%x00", `${base}..${head}`],
+    // --no-show-signature: log.showSignature prints the signature check on
+    // stdout, which would otherwise become part of the stated intent.
+    [...PLAIN, "log", "--no-show-signature", `--max-count=${max}`, "--format=%B%x00", `${base}..${head}`],
     { cwd, allowFailure: true }
   );
   return splitZ(out).map((message) => message.trim()).filter((message) => message.length > 0);
@@ -764,6 +1044,9 @@ function riskPathsFor(path, resolved) {
 }
 
 // src/core/triage.ts
+function estimateTokens(text) {
+  return Math.ceil(text.length / 4);
+}
 function estimateDiffTokens(change) {
   if (change.binary) return 0;
   const lines = change.adds + change.dels;
@@ -790,7 +1073,7 @@ var LOCK_PATTERNS = [
   /\.lock$/
 ];
 var GENERATED_PATTERNS = [
-  /(^|\/)(dist|build|out|coverage|node_modules|vendor|__snapshots__)\//,
+  /(^|\/)(dist|coverage|node_modules|vendor|__snapshots__)\//,
   /\.(generated|gen)\.[^/]+$/,
   /(^|\/)[^/]*\.pb\.[^/]+$/,
   /\.min\.(js|css)$/,
@@ -934,6 +1217,46 @@ function triage(changes, trackingIds, opts = DEFAULT_TRIAGE) {
   });
 }
 
+// src/core/checks.ts
+function checkKey(status2) {
+  const genre = status2.context?.genre ?? "";
+  const name = status2.context?.name ?? "";
+  return genre || name ? `${genre}/${name}` : "(unnamed)";
+}
+function checkLabel(status2) {
+  const genre = status2.context?.genre;
+  const name = status2.context?.name ?? "(unnamed)";
+  return genre ? `${genre}/${name}` : name;
+}
+function timeOf(status2) {
+  const stamp = Date.parse(status2.updatedDate ?? status2.creationDate ?? "");
+  return Number.isFinite(stamp) ? stamp : Number.NEGATIVE_INFINITY;
+}
+function latestStatuses(statuses) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const status2 of statuses) {
+    const key = checkKey(status2);
+    const current = latest.get(key);
+    if (!current || timeOf(status2) > timeOf(current) || timeOf(status2) === timeOf(current) && (status2.id ?? 0) > (current.id ?? 0)) {
+      latest.set(key, status2);
+    }
+  }
+  return [...latest.values()];
+}
+function summarizeStatuses(statuses) {
+  if (statuses.length === 0) return "none reported";
+  const latest = latestStatuses(statuses);
+  const counts = /* @__PURE__ */ new Map();
+  for (const status2 of latest) {
+    const state = (status2.state || "unknown").toLowerCase();
+    counts.set(state, (counts.get(state) ?? 0) + 1);
+  }
+  const states = [...counts].map(([state, count]) => `${state} x${count}`).join(", ");
+  const history = statuses.length > latest.length ? ` (latest of ${statuses.length} status updates)` : "";
+  const open2 = latest.filter((status2) => status2.state.toLowerCase() !== "succeeded").map((status2) => `${checkLabel(status2)} ${status2.state.toLowerCase()}`);
+  return `${states} across ${latest.length} check(s)${history}` + (open2.length > 0 ? ` \xB7 ${open2.slice(0, 5).join("; ")}` : "");
+}
+
 // src/core/batch.ts
 var DEFAULT_BATCH = {
   maxFiles: 10,
@@ -1075,6 +1398,268 @@ function mergeSiblings(batches, opts, rel) {
   return result;
 }
 
+// src/core/jsonDiff.ts
+var VALUE_CAP = 80;
+var SUMMARY_LINE_CAP = 300;
+function parseJson(text) {
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch {
+    return void 0;
+  }
+}
+function isObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function same(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => same(item, b[i]));
+  }
+  if (isObject(a) && isObject(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => k in b && same(a[k], b[k]));
+  }
+  return false;
+}
+function show(value) {
+  if (isObject(value)) return `{${Object.keys(value).length} keys}`;
+  if (Array.isArray(value) && JSON.stringify(value).length > VALUE_CAP) return `[${value.length} items]`;
+  const text = JSON.stringify(value) ?? "undefined";
+  return text.length > VALUE_CAP ? `${text.slice(0, VALUE_CAP)}\u2026` : text;
+}
+function stable(value) {
+  if (isObject(value)) {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(",")}}`;
+  }
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  return JSON.stringify(value) ?? "null";
+}
+function clip(text) {
+  return text.length > VALUE_CAP ? `${text.slice(0, VALUE_CAP)}\u2026` : text;
+}
+function join3(path, key) {
+  if (typeof key === "number") return `${path}[${key}]`;
+  return /^[A-Za-z_$][\w$-]*$/.test(key) ? path ? `${path}.${key}` : key : `${path}[${JSON.stringify(key)}]`;
+}
+function diffJson(a, b, path = "", out = []) {
+  if (same(a, b)) return out;
+  if (isObject(a) && isObject(b)) {
+    for (const key of [.../* @__PURE__ */ new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+      if (!(key in a)) out.push(`+ ${join3(path, key)} = ${show(b[key])}`);
+      else if (!(key in b)) out.push(`- ${join3(path, key)} (was ${show(a[key])})`);
+      else diffJson(a[key], b[key], join3(path, key), out);
+    }
+    return out;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const before = a.map(stable);
+    const after = b.map(stable);
+    const pending = [...after];
+    const removed = [];
+    for (const item of before) {
+      const at = pending.indexOf(item);
+      if (at >= 0) pending.splice(at, 1);
+      else removed.push(item);
+    }
+    const added = pending;
+    const scalars = [...a, ...b].every((item) => !isObject(item) && !Array.isArray(item));
+    if (scalars || added.length + removed.length < Math.max(a.length, b.length)) {
+      const where = path || "(root)";
+      if (added.length === 0 && removed.length === 0) out.push(`~ ${where}: order changed`);
+      for (const item of added) out.push(`+ ${where} gains ${clip(item)}`);
+      for (const item of removed) out.push(`- ${where} loses ${clip(item)}`);
+      return out;
+    }
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if (i >= a.length) out.push(`+ ${join3(path, i)} = ${show(b[i])}`);
+      else if (i >= b.length) out.push(`- ${join3(path, i)} (was ${show(a[i])})`);
+      else diffJson(a[i], b[i], join3(path, i), out);
+    }
+    return out;
+  }
+  out.push(`~ ${path || "(root)"}: ${show(a)} \u2192 ${show(b)}`);
+  return out;
+}
+var METHODS = ["get", "put", "post", "delete", "patch", "head", "options", "trace"];
+function isOpenApi(doc) {
+  return isObject(doc) && (typeof doc.openapi === "string" || typeof doc.swagger === "string");
+}
+function obj(value) {
+  return isObject(value) ? value : {};
+}
+function typeOf(schema) {
+  const s = obj(schema);
+  if (typeof s.$ref === "string") return s.$ref.slice(s.$ref.lastIndexOf("/") + 1);
+  if (s.type === "array" || Array.isArray(s.type) && s.type.includes("array")) {
+    return `array<${typeOf(s.items)}>`;
+  }
+  const type = Array.isArray(s.type) ? s.type.join("|") : typeof s.type === "string" ? s.type : void 0;
+  const format = typeof s.format === "string" ? s.format : void 0;
+  if (type && format) return `${type}(${format})`;
+  if (type) return type;
+  for (const combinator of ["oneOf", "anyOf", "allOf"]) {
+    if (Array.isArray(s[combinator])) return `${combinator}<${s[combinator].map(typeOf).join(",")}>`;
+  }
+  return "object";
+}
+function paramKey(param) {
+  const p = obj(param);
+  if (typeof p.$ref === "string") return p.$ref;
+  return `${String(p.in ?? "?")}:${String(p.name ?? "?")}`;
+}
+function describeParam(param) {
+  const p = obj(param);
+  if (typeof p.$ref === "string") return typeOf(p);
+  return `${String(p.name)} in ${String(p.in)}: ${typeOf(p.schema)}${p.required === true ? " (required)" : ""}`;
+}
+function responseSchemas(op) {
+  return Object.entries(obj(op.responses)).map(([code, response]) => {
+    const content = obj(obj(response).content);
+    const media = content["application/json"] ?? Object.values(content)[0];
+    const schema = obj(media).schema;
+    return schema ? `${code}: ${typeOf(schema)}` : code;
+  }).join(", ");
+}
+function describeOperation(op) {
+  const params = (Array.isArray(op.parameters) ? op.parameters : []).map(describeParam);
+  const body = obj(obj(obj(op.requestBody).content)["application/json"]).schema;
+  return [
+    params.length > 0 ? `params: ${params.join("; ")}` : "no params",
+    ...body ? [`body: ${typeOf(body)}`] : [],
+    `responses: ${responseSchemas(op)}`
+  ].join(" \xB7 ");
+}
+function describeSchema(schema) {
+  const required = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
+  const props = Object.entries(obj(schema.properties)).map(
+    ([name, prop]) => `${name}${required.has(name) ? "" : "?"}: ${typeOf(prop)}`
+  );
+  if (props.length === 0) return [`    ${typeOf(schema)}`];
+  return [`    ${props.join(", ")}`];
+}
+function diffOperation(prefix, a, b, out) {
+  const before = new Map((Array.isArray(a.parameters) ? a.parameters : []).map((p) => [paramKey(p), p]));
+  const after = new Map((Array.isArray(b.parameters) ? b.parameters : []).map((p) => [paramKey(p), p]));
+  for (const [key, param] of after) {
+    if (!before.has(key)) out.push(`${prefix} + param ${describeParam(param)}`);
+    else if (!same(before.get(key), param)) {
+      out.push(`${prefix} ~ param ${describeParam(before.get(key))} \u2192 ${describeParam(param)}`);
+    }
+  }
+  for (const [key, param] of before) {
+    if (!after.has(key)) out.push(`${prefix} - param ${describeParam(param)}`);
+  }
+  const ra = obj(a.responses);
+  const rb = obj(b.responses);
+  for (const code of Object.keys(rb)) {
+    if (!(code in ra)) out.push(`${prefix} + response ${code}`);
+    else if (!same(ra[code], rb[code])) out.push(`${prefix} ~ response ${code}: ${responseSchemas({ responses: { [code]: rb[code] } })}`);
+  }
+  for (const code of Object.keys(ra)) if (!(code in rb)) out.push(`${prefix} - response ${code}`);
+  const rest = diffJson(
+    Object.fromEntries(Object.entries(a).filter(([k]) => k !== "parameters" && k !== "responses")),
+    Object.fromEntries(Object.entries(b).filter(([k]) => k !== "parameters" && k !== "responses"))
+  );
+  for (const line of rest) out.push(`${prefix} ${line}`);
+}
+function diffSchema(name, a, b, out) {
+  const pa = obj(a.properties);
+  const pb = obj(b.properties);
+  const ra = new Set(Array.isArray(a.required) ? a.required.map(String) : []);
+  const rb = new Set(Array.isArray(b.required) ? b.required.map(String) : []);
+  for (const prop of Object.keys(pb)) {
+    if (!(prop in pa)) out.push(`  ~ ${name} + ${prop}${rb.has(prop) ? "" : "?"}: ${typeOf(pb[prop])}`);
+    else if (!same(pa[prop], pb[prop])) out.push(`  ~ ${name} ~ ${prop}: ${typeOf(pa[prop])} \u2192 ${typeOf(pb[prop])}`);
+  }
+  for (const prop of Object.keys(pa)) if (!(prop in pb)) out.push(`  ~ ${name} - ${prop}`);
+  for (const prop of rb) if (!ra.has(prop) && prop in pa) out.push(`  ~ ${name} now requires ${prop}`);
+  for (const prop of ra) if (!rb.has(prop) && prop in pb) out.push(`  ~ ${name} no longer requires ${prop}`);
+  const rest = diffJson(
+    Object.fromEntries(Object.entries(a).filter(([k]) => k !== "properties" && k !== "required")),
+    Object.fromEntries(Object.entries(b).filter(([k]) => k !== "properties" && k !== "required"))
+  );
+  for (const line of rest) out.push(`  ~ ${name} ${line}`);
+}
+function openApiSummary(a, b, lineOf) {
+  const out = [];
+  const at = (key) => {
+    const line = lineOf(key);
+    return line ? ` (line ${line})` : "";
+  };
+  const pathsA = obj(a.paths);
+  const pathsB = obj(b.paths);
+  const pathLines = [];
+  for (const path of [.../* @__PURE__ */ new Set([...Object.keys(pathsA), ...Object.keys(pathsB)])].sort()) {
+    const ia = obj(pathsA[path]);
+    const ib = obj(pathsB[path]);
+    if (!(path in pathsA)) {
+      for (const method of METHODS.filter((m) => m in ib)) {
+        pathLines.push(`+ ${method.toUpperCase()} ${path}${at(path)} \xB7 ${describeOperation(obj(ib[method]))}`);
+      }
+      continue;
+    }
+    if (!(path in pathsB)) {
+      pathLines.push(`- ${path} (${METHODS.filter((m) => m in ia).map((m) => m.toUpperCase()).join(", ")})`);
+      continue;
+    }
+    for (const method of METHODS) {
+      const prefix = `~ ${method.toUpperCase()} ${path}`;
+      if (!(method in ia) && method in ib) pathLines.push(`+ ${method.toUpperCase()} ${path} \xB7 ${describeOperation(obj(ib[method]))}`);
+      else if (method in ia && !(method in ib)) pathLines.push(`- ${method.toUpperCase()} ${path}`);
+      else if (method in ia && !same(ia[method], ib[method])) diffOperation(prefix, obj(ia[method]), obj(ib[method]), pathLines);
+    }
+    const rest = diffJson(
+      Object.fromEntries(Object.entries(ia).filter(([k]) => !METHODS.includes(k))),
+      Object.fromEntries(Object.entries(ib).filter(([k]) => !METHODS.includes(k)))
+    );
+    for (const line of rest) pathLines.push(`~ ${path} ${line}`);
+  }
+  out.push(`Operations: ${pathLines.length === 0 ? "unchanged" : ""}`.trimEnd(), ...pathLines.map((l) => `  ${l}`));
+  const schemasA = obj(obj(a.components).schemas);
+  const schemasB = obj(obj(b.components).schemas);
+  const schemaLines = [];
+  for (const name of [.../* @__PURE__ */ new Set([...Object.keys(schemasA), ...Object.keys(schemasB)])].sort()) {
+    if (!(name in schemasA)) {
+      const schema = obj(schemasB[name]);
+      const required = Array.isArray(schema.required) ? ` \xB7 required: ${schema.required.join(", ")}` : "";
+      schemaLines.push(`  + ${name}${at(name)}${required}`, ...describeSchema(schema));
+    } else if (!(name in schemasB)) {
+      schemaLines.push(`  - ${name}`);
+    } else if (!same(schemasA[name], schemasB[name])) {
+      diffSchema(name, obj(schemasA[name]), obj(schemasB[name]), schemaLines);
+    }
+  }
+  out.push(`Schemas: ${schemaLines.length === 0 ? "unchanged" : ""}`.trimEnd(), ...schemaLines);
+  const other = diffJson(
+    { ...Object.fromEntries(Object.entries(a).filter(([k]) => k !== "paths" && k !== "components")), components: { ...obj(a.components), schemas: null } },
+    { ...Object.fromEntries(Object.entries(b).filter(([k]) => k !== "paths" && k !== "components")), components: { ...obj(b.components), schemas: null } }
+  );
+  out.push(`Other: ${other.length === 0 ? "unchanged" : ""}`.trimEnd(), ...other.map((l) => `  ${l}`));
+  return out;
+}
+function summarizeJsonChange(baseText, headText, cap2 = SUMMARY_LINE_CAP) {
+  const head = parseJson(headText);
+  if (head === void 0) return void 0;
+  const base = baseText === void 0 || baseText === "" ? void 0 : parseJson(baseText);
+  if (baseText && base === void 0) return void 0;
+  const headLines = headText.split("\n");
+  const lineOf = (key) => {
+    const needle = `${JSON.stringify(key)}:`;
+    let found;
+    for (let i = 0; i < headLines.length; i++) {
+      if (headLines[i].trimStart().startsWith(needle)) {
+        if (found !== void 0) return void 0;
+        found = i + 1;
+      }
+    }
+    return found;
+  };
+  const lines = isOpenApi(head) && (base === void 0 || isOpenApi(base)) ? ["OpenAPI document; key order ignored.", ...openApiSummary(obj(base), head, lineOf)] : ["JSON document; key order ignored.", ...diffJson(base ?? {}, head)];
+  if (lines.length <= cap2) return lines;
+  return [...lines.slice(0, cap2), `\u2026 ${lines.length - cap2} more line(s); read the rest with prr diff --path`];
+}
+
 // src/core/guidance.ts
 var SCOPED_NAMES = ["AGENTS.md", "CLAUDE.md", "REVIEW.md"];
 var COPILOT_FILE = /^(?:(.*)\/)?\.github\/copilot-instructions\.md$/;
@@ -1169,8 +1754,10 @@ function appliesTo(ref, path) {
 function guidanceForPath(path, refs) {
   return refs.filter((ref) => appliesTo(ref, path));
 }
+var GIT_FILTER_NAMES = [".gitattributes", ".gitignore", ".gitmodules"];
 function isReviewConfiguration(path) {
   if (path === ".pr-review/rules.json") return true;
+  if (GIT_FILTER_NAMES.includes(baseName(path))) return true;
   if (COPILOT_FILE.test(path) || INSTRUCTIONS_FILE.test(path)) return true;
   return SCOPED_NAMES.includes(baseName(path));
 }
@@ -1209,28 +1796,29 @@ function locate(content, evidence) {
   if (needle.length === 0) return void 0;
   const lines = content.split("\n");
   const normalized = lines.map(normalize);
+  const text = normalized.flatMap((line, i) => line.length > 0 ? [{ line: i + 1, value: line }] : []);
   const matches = [];
-  for (let i = 0; i + needle.length <= normalized.length; i++) {
+  for (let i = 0; i + needle.length <= text.length; i++) {
     let ok = true;
     for (let j = 0; j < needle.length; j++) {
-      if (normalized[i + j] !== needle[j]) {
+      if (text[i + j].value !== needle[j]) {
         ok = false;
         break;
       }
     }
-    if (ok) matches.push({ startLine: i + 1, endLine: i + needle.length });
+    if (ok) matches.push({ startLine: text[i].line, endLine: text[i + needle.length - 1].line });
   }
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) {
     return "ambiguous";
   }
   if (needle.length === 1) {
-    const hits = [];
+    const hits2 = [];
     for (let i = 0; i < normalized.length; i++) {
-      if (normalized[i].includes(needle[0])) hits.push({ startLine: i + 1, endLine: i + 1 });
+      if (normalized[i].includes(needle[0])) hits2.push({ startLine: i + 1, endLine: i + 1 });
     }
-    if (hits.length === 1) return hits[0];
-    if (hits.length > 1) return "ambiguous";
+    if (hits2.length === 1) return hits2[0];
+    if (hits2.length > 1) return "ambiguous";
   }
   return void 0;
 }
@@ -1284,17 +1872,17 @@ function readEvidenceBlock(body) {
   const lines = body.split("\n");
   const heading = lines.findIndex((line) => line.trim() === "**Evidence**");
   if (heading < 0) return void 0;
-  const open = lines[heading + 1]?.trim() ?? "";
-  if (!/^`{3,}$/.test(open)) return void 0;
-  const close = lines.findIndex((line, i) => i > heading + 1 && line.trim() === open);
+  const open2 = lines[heading + 1]?.trim() ?? "";
+  if (!/^`{3,}$/.test(open2)) return void 0;
+  const close = lines.findIndex((line, i) => i > heading + 1 && line.trim() === open2);
   if (close < 0) return void 0;
   return lines.slice(heading + 2, close).join("\n");
 }
 function parseFindingMarker(body) {
   const match = MARKER.exec(body);
   if (!match) return void 0;
-  const firstLine = body.split("\n")[0] ?? "";
-  const severity = SEVERITY_WORDS.find(([pattern]) => pattern.test(firstLine))?.[1];
+  const firstLine3 = body.split("\n")[0] ?? "";
+  const severity = SEVERITY_WORDS.find(([pattern]) => pattern.test(firstLine3))?.[1];
   const evidence = readEvidenceBlock(body);
   return {
     id: match[1],
@@ -1305,23 +1893,41 @@ function parseFindingMarker(body) {
 function stripMarkers(body) {
   return body.replace(/<!--[^]*?-->/g, "").replace(/_?prr finding `[0-9a-f]+`_?/g, "").trim();
 }
-async function collectPriorFindings(threads, readFile6) {
+async function collectPriorFindings(threads, readFile9, opts = {}) {
   const out = [];
   const cache2 = /* @__PURE__ */ new Map();
+  const read = async (path) => {
+    if (!cache2.has(path)) cache2.set(path, await readFile9(path));
+    return cache2.get(path);
+  };
   for (const thread of threads) {
     if (thread.isDeleted || thread.comments.length === 0) continue;
     const marker = parseFindingMarker(thread.comments[0].body);
     if (!marker) continue;
     let evidenceStillPresent = null;
+    let currentPath;
     if (thread.path && marker.evidence) {
-      if (!cache2.has(thread.path)) cache2.set(thread.path, await readFile6(thread.path));
-      const content = cache2.get(thread.path);
-      evidenceStillPresent = content ? locate(content, marker.evidence) !== void 0 : false;
+      const mapped = opts.renames?.get(thread.path) ?? thread.path;
+      const content = await read(mapped);
+      if (content) {
+        evidenceStillPresent = locate(content, marker.evidence) !== void 0;
+        if (mapped !== thread.path) currentPath = mapped;
+      } else {
+        const holders = [];
+        for (const path of opts.changedPaths ?? []) {
+          if (path === mapped) continue;
+          const other = await read(path);
+          if (other && locate(other, marker.evidence) !== void 0) holders.push(path);
+        }
+        evidenceStillPresent = holders.length > 0;
+        if (holders.length === 1) currentPath = holders[0];
+      }
     }
     out.push({
       threadId: thread.id,
       findingId: marker.id,
       ...thread.path ? { path: thread.path } : {},
+      ...currentPath ? { currentPath } : {},
       ...thread.line !== void 0 ? { line: thread.line } : {},
       status: thread.status,
       ...marker.severity ? { severity: marker.severity } : {},
@@ -1338,6 +1944,39 @@ function isOpenThreadStatus(status2) {
 
 // src/core/payload.ts
 var INLINE_REVIEW_GUIDANCE_CAP = 3e3;
+var LARGE_JSON_DIFF_TOKENS = 6e3;
+var OTHER_FILES_CAP = 40;
+function dirOf3(path) {
+  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+}
+function stemOf2(path) {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return name.split(".")[0].toLowerCase();
+}
+function otherChangedFiles(batch, files, batches, cap2 = OTHER_FILES_CAP) {
+  const inBatch = new Set(batch.files);
+  const others = files.filter((f) => !inBatch.has(f.path));
+  if (others.length === 0) return [];
+  const dirs = new Set(batch.files.map(dirOf3));
+  const stems = new Set(batch.files.map(stemOf2));
+  const batchOf = new Map(batches.flatMap((b) => b.files.map((path) => [path, b.id])));
+  const related = (f) => (stems.has(stemOf2(f.path)) ? 2 : 0) + (dirs.has(dirOf3(f.path)) ? 1 : 0);
+  const ordered = others.map((f) => ({ f, score: related(f) })).sort((a, b) => b.score - a.score || b.f.risk - a.f.risk || a.f.path.localeCompare(b.f.path));
+  const out = [
+    "## Other changed files in this review",
+    "",
+    "Not in this batch, related ones first. When a change here depends on one of them, read its diff with `prr diff --path <path>` instead of assuming it is unchanged.",
+    ""
+  ];
+  for (const { f } of ordered.slice(0, cap2)) {
+    const where = batchOf.has(f.path) ? `batch ${batchOf.get(f.path)}` : `not reviewed (${f.reason})`;
+    const renamed = f.oldPath && f.oldPath !== f.path ? ` (from \`${f.oldPath}\`)` : "";
+    out.push(`- \`${f.path}\`${renamed} ${f.status} +${f.adds} -${f.dels} \xB7 ${where}`);
+  }
+  if (ordered.length > cap2) out.push(`- \u2026 and ${ordered.length - cap2} more (files.json)`);
+  out.push("");
+  return out;
+}
 function annotateDiff(diff) {
   const out = [];
   let newLine = 0;
@@ -1372,9 +2011,11 @@ function excerpt(body, limit) {
   return flat.length > limit ? `${flat.slice(0, limit)}\u2026` : flat;
 }
 function threadSummary(threads, path, prior) {
-  const relevant = threads.filter((t) => t.path === path && !t.isDeleted && t.comments.length > 0);
-  if (relevant.length === 0) return "";
   const priorById = new Map(prior.map((p) => [p.threadId, p]));
+  const relevant = threads.filter(
+    (t) => (t.path === path || priorById.get(t.id)?.currentPath === path) && !t.isDeleted && t.comments.length > 0
+  );
+  if (relevant.length === 0) return "";
   const lines = [];
   for (const t of relevant) {
     const first = t.comments[0];
@@ -1423,9 +2064,7 @@ async function renderPayload(batch, ctx) {
   const parts = [];
   parts.push(`# Review batch ${batch.id} \u2014 ${batch.label}`);
   parts.push("");
-  parts.push(
-    `Files: ${batch.files.length} \xB7 estimated tokens: ${batch.estTokens} \xB7 risk: ${batch.risk} \xB7 plan first: ${batch.needsPlan ? "yes" : "no"}`
-  );
+  const sizeLine = parts.push("") - 1;
   parts.push(`Source revision: ${ctx.sourceSHA}`);
   parts.push(`Base revision: ${ctx.baseSHA}`);
   if (ctx.depth) parts.push(`Review depth: ${ctx.depth}`);
@@ -1437,7 +2076,7 @@ async function renderPayload(batch, ctx) {
   if (ctx.intent) {
     parts.push("## Stated intent", "");
     parts.push(
-      "Check each change against this: does it do what was asked, completely, without doing something else?",
+      "Check each change against this: does it do what was asked, completely, without doing something else? Where the author states something specific about the change (a value is guarded, a module is the single source, behaviour is unchanged, a case is covered), test that statement against the code on its own and record it as a claim; a statement the code keeps only in part is a finding.",
       ""
     );
     parts.push(ctx.intent, "");
@@ -1445,7 +2084,7 @@ async function renderPayload(batch, ctx) {
   parts.push(...guidanceSection(batch, ctx));
   for (const path of batch.files) {
     const meta = ctx.files.get(path);
-    const raw = await fileDiff(ctx.repoRoot, ctx.baseSHA, ctx.sourceSHA, path);
+    const raw = ctx.diffs?.get(path) ?? await fileDiff(ctx.repoRoot, ctx.baseSHA, ctx.sourceSHA, path);
     parts.push(
       `<file path="${path}" status="${meta?.status ?? "edit"}" category="${meta?.category ?? "unknown"}" adds="${meta?.adds ?? 0}" dels="${meta?.dels ?? 0}" risk="${meta?.risk ?? 0}">`
     );
@@ -1462,22 +2101,40 @@ async function renderPayload(batch, ctx) {
     }
     const threadNote = threadSummary(ctx.threads, path, ctx.priorFindings ?? []);
     if (threadNote) parts.push(threadNote.trimEnd());
-    parts.push("```diff");
-    parts.push(annotateDiff(raw));
-    parts.push("```");
+    const summary = path.toLowerCase().endsWith(".json") && meta?.status !== "delete" && estimateTokens(raw) > LARGE_JSON_DIFF_TOKENS ? summarizeJsonChange(
+      meta?.status === "add" ? void 0 : await showFile(ctx.repoRoot, ctx.baseSHA, meta?.oldPath ?? path),
+      await showFile(ctx.repoRoot, ctx.sourceSHA, path)
+    ) : void 0;
+    if (summary) {
+      parts.push(
+        "",
+        `Structural summary instead of the ${raw.split("\n").length}-line diff (key order ignored). Read exact lines with \`prr diff --path\`, \`prr context --path\` or \`prr grep\`; quote evidence from the file itself.`,
+        "```text",
+        ...summary,
+        "```"
+      );
+    } else {
+      parts.push("```diff");
+      parts.push(annotateDiff(raw));
+      parts.push("```");
+    }
     parts.push("</file>");
     parts.push("");
   }
+  if (ctx.batches) {
+    parts.push(...otherChangedFiles(batch, [...ctx.files.values()], ctx.batches));
+  }
+  parts[sizeLine] = `Files: ${batch.files.length} \xB7 payload tokens: ~${estimateTokens(parts.join("\n"))} \xB7 risk: ${batch.risk} \xB7 plan first: ${batch.needsPlan ? "yes" : "no"}`;
   return parts.join("\n");
 }
 
 // src/core/generated.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 function normalizeGeneratedContent(content) {
   return content.replace(/^#if NET\d+_\d+\s*$/gm, "#if NET_TARGET").replace(/\r\n/g, "\n").trim();
 }
 function contentHash(content) {
-  return createHash("sha256").update(normalizeGeneratedContent(content)).digest("hex");
+  return createHash2("sha256").update(normalizeGeneratedContent(content)).digest("hex");
 }
 function collapseGeneratedDuplicates(files, contents) {
   const groups = /* @__PURE__ */ new Map();
@@ -1519,25 +2176,25 @@ function collapseGeneratedDuplicates(files, contents) {
 }
 
 // src/core/store.ts
-import { mkdir, readFile as readFile3, writeFile, appendFile, readdir } from "node:fs/promises";
+import { mkdir, readFile as readFile3, writeFile as writeFile2, appendFile, readdir } from "node:fs/promises";
 import { existsSync as existsSync2 } from "node:fs";
 import { homedir as homedir2, platform as platform2 } from "node:os";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 function cacheRoot() {
   const override = process.env.PR_REVIEW_HOME;
   if (override) return override;
   if (platform2() === "win32") {
     const local = process.env.LOCALAPPDATA;
-    if (local) return join3(local, "pr-review");
+    if (local) return join4(local, "pr-review");
   }
   const xdg = process.env.XDG_CACHE_HOME;
-  return join3(xdg || join3(homedir2(), ".cache"), "pr-review");
+  return join4(xdg || join4(homedir2(), ".cache"), "pr-review");
 }
 function runDirFor(meta) {
   const revision = meta.sourceSHA === "WORKTREE" ? meta.targetSHA : meta.sourceSHA;
   const subject = meta.scope === "ado-pr" ? `${meta.org}-${meta.repo}-pr${meta.prId}` : `${meta.repo}-${meta.scope}`;
   const slug = `${subject}-${revision.slice(0, 12)}`.replace(/[^\w.-]/g, "_");
-  return join3(cacheRoot(), slug);
+  return join4(cacheRoot(), slug);
 }
 async function findLatestRun(cwd) {
   const root = cacheRoot();
@@ -1550,11 +2207,11 @@ async function findLatestRun(cwd) {
   const candidates = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const metaPath = join3(root, entry.name, "run.json");
+    const metaPath = join4(root, entry.name, "run.json");
     if (!existsSync2(metaPath)) continue;
     const meta = JSON.parse(await readFile3(metaPath, "utf8"));
     candidates.push({
-      dir: join3(root, entry.name),
+      dir: join4(root, entry.name),
       at: Date.parse(meta.createdAt) || 0,
       repoRoot: meta.repoRoot ?? ""
     });
@@ -1577,7 +2234,7 @@ async function findLatestRun(cwd) {
   return local[0].dir;
 }
 async function writeJson(path, value) {
-  await writeFile(path, `${JSON.stringify(value, null, 2)}
+  await writeFile2(path, `${JSON.stringify(value, null, 2)}
 `, "utf8");
 }
 async function readJson(path, fallback) {
@@ -1589,26 +2246,36 @@ async function readJsonl(path) {
   const text = await readFile3(path, "utf8");
   return text.split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
+function currentVerdicts(files, verdicts) {
+  const hashOf = new Map(files.map((f) => [f.path, f.diffHash]));
+  const latest = /* @__PURE__ */ new Map();
+  for (const verdict of verdicts) {
+    const expected = hashOf.get(verdict.path);
+    if (expected !== void 0 && verdict.diffHash !== expected) continue;
+    latest.set(verdict.path, verdict);
+  }
+  return latest;
+}
 var RunStore = class _RunStore {
   dir;
   constructor(dir) {
     this.dir = dir;
   }
   static async create(meta) {
-    await mkdir(join3(meta.runDir, "payload"), { recursive: true });
+    await mkdir(join4(meta.runDir, "payload"), { recursive: true });
     const store = new _RunStore(meta.runDir);
     await writeJson(store.path("run.json"), meta);
     return store;
   }
   static async open(dir) {
     const resolved = dir ?? await findLatestRun();
-    if (!existsSync2(join3(resolved, "run.json"))) {
+    if (!existsSync2(join4(resolved, "run.json"))) {
       throw new Error(`Not a prepared run directory: ${resolved}`);
     }
     return new _RunStore(resolved);
   }
   path(...parts) {
-    return join3(this.dir, ...parts);
+    return join4(this.dir, ...parts);
   }
   meta() {
     return readJson(this.path("run.json"), void 0);
@@ -1627,7 +2294,7 @@ var RunStore = class _RunStore {
   }
   /** Writes a markdown document such as intent.md or guidance.md. */
   writeText(relative, content) {
-    return writeFile(this.path(relative), content, "utf8");
+    return writeFile2(this.path(relative), content, "utf8");
   }
   writePriorFindings(value) {
     return writeJson(this.path("prior-findings.json"), value);
@@ -1657,7 +2324,7 @@ var RunStore = class _RunStore {
     return readJson(this.path("batches.json"), []);
   }
   writePayload(relative, content) {
-    return writeFile(this.path(relative), content, "utf8");
+    return writeFile2(this.path(relative), content, "utf8");
   }
   readVerdicts() {
     return readJsonl(this.path("verdicts.jsonl"));
@@ -1686,13 +2353,46 @@ var RunStore = class _RunStore {
   }
   async replaceFindings(findings) {
     const lines = findings.map((f) => JSON.stringify(f)).join("\n");
-    await writeFile(this.path("findings.jsonl"), findings.length ? `${lines}
+    await writeFile2(this.path("findings.jsonl"), findings.length ? `${lines}
 ` : "", "utf8");
   }
-  /** Number of verdicts already recorded for this revision. */
-  async carriedProgress() {
+  readClaims() {
+    return readJson(this.path("claims.json"), { claims: [] });
+  }
+  writeClaims(ledger) {
+    return writeJson(this.path("claims.json"), ledger);
+  }
+  /**
+   * Keeps recorded verdicts only where they still describe the prepared diff.
+   *
+   * Re-running `prepare` on the same run directory is normally a resume, but
+   * the run is keyed by the source revision alone: the base can move, the scope
+   * can narrow with --since, and a working tree changes without any revision
+   * changing at all. A verdict carries over only when its file is still
+   * reviewable and its diff identity is unchanged; anything else must be read
+   * again. Findings are kept: finalize re-verifies them against the revision.
+   */
+  async reconcileProgress(files, batches) {
     const verdicts = await this.readVerdicts();
-    return new Set(verdicts.map((v) => v.path)).size;
+    if (verdicts.length === 0) return { kept: 0, dropped: 0 };
+    const byPath = new Map(files.map((f) => [f.path, f]));
+    const batchOf = new Map(batches.flatMap((b) => b.files.map((path) => [path, b.id])));
+    const keptPaths = /* @__PURE__ */ new Set();
+    const allPaths = /* @__PURE__ */ new Set();
+    const kept = [];
+    for (const verdict of verdicts) {
+      allPaths.add(verdict.path);
+      const file = byPath.get(verdict.path);
+      if (file?.decision !== "review" || file.diffHash === void 0 || verdict.diffHash !== file.diffHash) {
+        continue;
+      }
+      keptPaths.add(verdict.path);
+      kept.push({ ...verdict, batch: batchOf.get(verdict.path) ?? verdict.batch });
+    }
+    const lines = kept.map((v) => JSON.stringify(v)).join("\n");
+    await writeFile2(this.path("verdicts.jsonl"), kept.length ? `${lines}
+` : "", "utf8");
+    return { kept: keptPaths.size, dropped: allPaths.size - keptPaths.size };
   }
   /**
    * Clears recorded progress while keeping the pinned evidence.
@@ -1702,8 +2402,9 @@ var RunStore = class _RunStore {
    * for explicitly.
    */
   async resetProgress() {
-    await writeFile(this.path("verdicts.jsonl"), "", "utf8");
-    await writeFile(this.path("findings.jsonl"), "", "utf8");
+    await writeFile2(this.path("verdicts.jsonl"), "", "utf8");
+    await writeFile2(this.path("findings.jsonl"), "", "utf8");
+    await writeJson(this.path("claims.json"), { claims: [] });
   }
 };
 
@@ -1711,6 +2412,7 @@ var RunStore = class _RunStore {
 var DESCRIPTION_CAP = 4e3;
 var WORK_ITEM_FIELD_CAP = 1500;
 var COMMIT_CAP = 400;
+var REQUIREMENTS_CAP = 16e3;
 var PAYLOAD_INTENT_CAP = 2500;
 var ENTITIES = {
   "&nbsp;": " ",
@@ -1736,6 +2438,25 @@ function demoteHeadings(text) {
     return fence ? line : line.replace(/^(#{1,4})(\s)/, "###$1$2");
   }).join("\n");
 }
+function authoredText(description) {
+  return description.replace(/<!--[\s\S]*?-->/g, "").split("\n").filter((line) => {
+    const t = line.trim();
+    if (!t) return false;
+    if (/^#{1,6}(\s|$)/.test(t)) return false;
+    if (/^[-*+]\s+\[\s\]/.test(t)) return false;
+    if (/^([-*+]|\d+[.)])\s*$/.test(t)) return false;
+    if (/^([-*_]\s*){3,}$/.test(t)) return false;
+    return true;
+  }).join("\n").trim();
+}
+function descriptionState(description) {
+  if (description === void 0) return "absent";
+  if (!description.trim()) return "empty";
+  return authoredText(description) ? "text" : "template";
+}
+function hasAuthoredClaims(intent) {
+  return descriptionState(intent.description) === "text" || (intent.commits?.length ?? 0) > 0;
+}
 function cap(text, limit) {
   const trimmed = text.trim();
   return trimmed.length > limit ? `${trimmed.slice(0, limit)} \u2026[truncated]` : trimmed;
@@ -1744,8 +2465,9 @@ function renderIntent(intent) {
   const parts = ["# Change intent", "", `**Title:** ${intent.title}`, ""];
   if (intent.description !== void 0) {
     parts.push("## Description", "");
+    const state = descriptionState(intent.description);
     parts.push(
-      intent.description.trim() ? demoteHeadings(cap(intent.description, DESCRIPTION_CAP)) : "_(empty)_"
+      state === "text" ? demoteHeadings(cap(intent.description, DESCRIPTION_CAP)) : state === "template" ? "_(unfilled template: only headings, comments and unchecked boxes; the author wrote nothing)_" : "_(empty)_"
     );
     parts.push("");
   }
@@ -1767,6 +2489,14 @@ function renderIntent(intent) {
   } else if (intent.workItems) {
     parts.push("_No linked work items._", "");
   }
+  if (intent.requirements) {
+    parts.push(
+      `## Requirements supplied by the reviewer (${intent.requirements.source})`,
+      "",
+      demoteHeadings(intent.requirements.text.trim()),
+      ""
+    );
+  }
   if (intent.commits && intent.commits.length > 0) {
     parts.push("## Commit messages (newest first)", "");
     for (const message of intent.commits) {
@@ -1782,6 +2512,57 @@ function intentExcerpt(rendered) {
   return `${body.slice(0, PAYLOAD_INTENT_CAP)}
 
 \u2026[excerpt; the full text is in intent.md]`;
+}
+
+// src/core/claims.ts
+import { createHash as createHash3 } from "node:crypto";
+var CLAIM_STATUSES = ["holds", "partial", "contradicted", "unverifiable"];
+function claimsCheckRequired(meta) {
+  return meta.intentClaims === true && meta.depth !== "quick" && meta.compareTo === void 0;
+}
+function normalizeQuote(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+function claimId(quote) {
+  return createHash3("sha1").update(normalizeQuote(quote).toLowerCase()).digest("hex").slice(0, 12);
+}
+function claimCounts(ledger) {
+  const counts = { holds: 0, partial: 0, contradicted: 0, unverifiable: 0 };
+  for (const claim of ledger.claims) counts[claim.status]++;
+  return counts;
+}
+function firstLine(text) {
+  return text.trim().split("\n")[0].trim().slice(0, 160);
+}
+function renderClaim(claim) {
+  const parts = [`- **${claim.status}** \u2014 \u201C${normalizeQuote(claim.quote)}\u201D \u2014 ${claim.detail}`];
+  if (claim.evidence) parts.push(` (\`${claim.evidence.path}\`: \`${firstLine(claim.evidence.text)}\`)`);
+  if (claim.finding) parts.push(` \u2192 finding ${claim.finding}`);
+  if (claim.question) parts.push(` \u2192 open question`);
+  return parts.join("");
+}
+function renderClaims(ledger) {
+  const sections = [];
+  if (ledger.claims.length > 0) {
+    const order = ["contradicted", "partial", "unverifiable", "holds"];
+    const sorted = [...ledger.claims].sort(
+      (a, b) => order.indexOf(a.status) - order.indexOf(b.status) || a.quote.localeCompare(b.quote)
+    );
+    sections.push(
+      "#### Description claims checked (summarize in the Summary; unverifiable ones are validation gaps)\n\n" + sorted.map(renderClaim).join("\n")
+    );
+  } else if (ledger.none) {
+    sections.push(`#### Description claims
+
+_No concrete, checkable claim: ${ledger.none.reason}_`);
+  }
+  const questions = ledger.claims.filter((claim) => claim.question);
+  if (questions.length > 0) {
+    sections.push(
+      "#### For Open Questions (description claims)\n\n" + questions.map((claim) => `- \u201C${normalizeQuote(claim.quote)}\u201D (${claim.status}): ${claim.question}`).join("\n")
+    );
+  }
+  return sections;
 }
 
 // src/core/riskTier.ts
@@ -1844,6 +2625,22 @@ var TOOL_VERSION = "0.4.0";
 // src/commands/prepare.ts
 var DEPTHS = ["quick", "standard", "deep"];
 var MAX_WORK_ITEMS = 10;
+async function readRequirements(file) {
+  const path = resolve(process.cwd(), file);
+  let text;
+  try {
+    text = (await readFile4(path, "utf8")).replace(/^\uFEFF/, "").trim();
+  } catch (err) {
+    throw new Error(`--intent-file: cannot read ${file}: ${err.message}`);
+  }
+  if (!text) throw new Error(`--intent-file: ${file} is empty.`);
+  if (text.length > REQUIREMENTS_CAP) {
+    throw new Error(
+      `--intent-file: ${file} has ${text.length} characters; keep it to the requirements of this change (at most ${REQUIREMENTS_CAP}).`
+    );
+  }
+  return { source: basename(path), text };
+}
 async function resolveTarget(target, cwd) {
   const fromUrl = parsePrUrl(target);
   if (fromUrl?.prId) return fromUrl;
@@ -2052,6 +2849,12 @@ async function prepare(args) {
     throw new Error(`--depth must be one of ${DEPTHS.join(", ")}.`);
   }
   const scope = isLocal ? await prepareLocalScope(args, root) : await prepareAdoScope(args, root);
+  if (args.intentFile) {
+    scope.intent = {
+      ...scope.intent ?? { title: scope.meta.title },
+      requirements: await readRequirements(args.intentFile)
+    };
+  }
   const rules = await loadRules(root, args.rule, { rev: scope.meta.baseSHA });
   let changes = await listChanges(root, scope.meta.baseSHA, scope.meta.sourceSHA);
   if (args.since !== void 0 && scope.iterationPaths) {
@@ -2075,6 +2878,13 @@ async function prepare(args) {
     ...args.maxTokens !== void 0 ? { maxTokens: args.maxTokens } : {}
   });
   const reviewPaths = files.filter((f) => f.decision === "review").map((f) => f.path);
+  const diffs = /* @__PURE__ */ new Map();
+  for (const path of reviewPaths) {
+    diffs.set(path, await fileDiff(root, scope.meta.baseSHA, scope.meta.sourceSHA, path));
+  }
+  files = files.map(
+    (f) => diffs.has(f.path) ? { ...f, diffHash: diffIdentity(diffs.get(f.path)) } : f
+  );
   const baseTree = await listTree(root, scope.meta.baseSHA);
   const guidanceContents = /* @__PURE__ */ new Map();
   for (const path of instructionFiles(baseTree)) {
@@ -2089,7 +2899,13 @@ async function prepare(args) {
   const configChanges = files.filter((f) => isReviewConfiguration(f.path)).map((f) => f.path);
   const priorFindings = await collectPriorFindings(
     scope.threads,
-    (path) => showFile(root, scope.meta.sourceSHA, path)
+    (path) => showFile(root, scope.meta.sourceSHA, path),
+    {
+      renames: new Map(
+        files.flatMap((f) => f.oldPath && f.oldPath !== f.path ? [[f.oldPath, f.path]] : [])
+      ),
+      changedPaths: files.filter((f) => f.status !== "delete" && !f.binary && f.category !== "secret").map((f) => f.path)
+    }
   );
   const riskTier = computeRiskTier(files, rules.alwaysHuman);
   const runDir = runDirFor(scope.meta);
@@ -2100,11 +2916,12 @@ async function prepare(args) {
     riskTier,
     ...rules.sources.length > 0 ? { ruleSources: rules.sources } : {},
     ...rules.maxLowFindings !== void 0 ? { limits: { maxLowFindings: rules.maxLowFindings } } : {},
-    ...guidanceRefs.length > 0 ? { guidanceFiles: guidanceRefs.map((ref) => ref.path) } : {}
+    ...guidanceRefs.length > 0 ? { guidanceFiles: guidanceRefs.map((ref) => ref.path) } : {},
+    ...scope.intent && hasAuthoredClaims(scope.intent) ? { intentClaims: true } : {}
   };
   const store = await RunStore.create(meta);
-  const carried = await store.carriedProgress();
   if (args.reset) await store.resetProgress();
+  const carried = await store.reconcileProgress(files, batches);
   if (scope.pullRequest) await store.writePullRequest(scope.pullRequest);
   if (scope.policies) await store.writePolicies(scope.policies);
   if (scope.builds) await store.writeBuilds(scope.builds);
@@ -2128,17 +2945,21 @@ async function prepare(args) {
       depth,
       ...intentDoc ? { intent: intentExcerpt(intentDoc) } : {},
       guidance: { refs: guidanceRefs, contents: guidanceContents },
-      priorFindings
+      priorFindings,
+      diffs,
+      batches
     });
     await store.writePayload(batch.payload, content);
+    batch.estTokens = estimateTokens(content);
   }
+  await store.writeBatches(batches);
   return formatSummary({
     meta,
     files,
     batches,
     threadCount: scope.threads.length,
     credSource: scope.credentialSource,
-    carried: args.reset ? 0 : carried,
+    carried,
     ruleSources: rules.sources,
     policies: scope.policies,
     builds: scope.builds,
@@ -2200,32 +3021,45 @@ function formatSummary(input) {
   if (input.intent) {
     const items = input.intent.workItems;
     const parts = [
-      input.intent.description !== void 0 ? input.intent.description.trim() ? "description" : "empty description" : void 0,
+      {
+        absent: void 0,
+        empty: "empty description",
+        template: "unfilled description template",
+        text: "description"
+      }[descriptionState(input.intent.description)],
       items ? `${items.length} work item(s)` : void 0,
       input.intent.workItemsError ? "work items unavailable" : void 0,
-      input.intent.commits ? `${input.intent.commits.length} commit message(s)` : void 0
+      input.intent.commits ? `${input.intent.commits.length} commit message(s)` : void 0,
+      input.intent.requirements ? `requirements from ${input.intent.requirements.source}` : void 0
     ].filter(Boolean);
     lines.push(`  intent: ${parts.join(", ") || "title only"} (intent.md)`);
+    if (claimsCheckRequired(meta)) {
+      lines.push(
+        '  claims: check each concrete claim of the description against the code before finalize ({"claims": [...]} or {"noClaims": "reason"})'
+      );
+    }
   }
   if (input.guidance.length > 0) {
     lines.push(`  guidance: ${input.guidance.map((ref) => ref.path).join(", ")} (guidance.md, base revision)`);
   }
   if (input.configChanges.length > 0) {
     lines.push(
-      `  WARNING: this change edits review configuration (${input.configChanges.join(", ")}); the base revision copy was applied. Review the edit itself as a finding candidate.`
+      `  WARNING: this change edits review configuration (${input.configChanges.join(", ")}); rules and guidance come from the base revision and binary status from file content, so the edit cannot exempt this change from review. Review the edit itself as a finding candidate.`
     );
   }
   if (input.priorFindings.length > 0) {
-    const open = input.priorFindings.filter((p) => isOpenThreadStatus(p.status));
-    const gone = open.filter((p) => p.evidenceStillPresent === false).length;
-    const replied = open.filter((p) => p.replies.length > 0).length;
+    const open2 = input.priorFindings.filter((p) => isOpenThreadStatus(p.status));
+    const gone = open2.filter((p) => p.evidenceStillPresent === false).length;
+    const replied = open2.filter((p) => p.replies.length > 0).length;
     lines.push(
-      `  prior prr findings: ${input.priorFindings.length} posted, ${open.length} open \xB7 ${gone} with evidence gone (fix candidates) \xB7 ${replied} with replies (prior-findings.json)`
+      `  prior prr findings: ${input.priorFindings.length} posted, ${open2.length} open \xB7 ${gone} with evidence gone (fix candidates) \xB7 ${replied} with replies (prior-findings.json)`
     );
   }
   if (meta.scope === "ado-pr") {
     lines.push(`  policies: ${evidenceSummary(policies)}`);
-    lines.push(`  PR statuses/builds: ${evidenceSummary(builds)}`);
+    lines.push(
+      `  PR statuses/builds: ${!builds ? "not applicable" : builds.available ? summarizeStatuses(builds.items) : `unavailable (${builds.error ?? "request failed"})`}`
+    );
   }
   lines.push("");
   lines.push(`batches ${batches.length} (highest risk first):`);
@@ -2236,9 +3070,14 @@ function formatSummary(input) {
   }
   lines.push("");
   lines.push(`run dir: ${meta.runDir}`);
-  if (carried > 0) {
+  if (carried.kept > 0) {
     lines.push(
-      `carried over: ${carried} verdict(s) from an earlier pass over this revision (re-run with --reset to start clean)`
+      `carried over: ${carried.kept} verdict(s) from an earlier pass whose diff is unchanged (re-run with --reset to start clean)`
+    );
+  }
+  if (carried.dropped > 0) {
+    lines.push(
+      `discarded: ${carried.dropped} earlier verdict(s) whose file changed or left the review scope; review those files again`
     );
   }
   lines.push(`next: read ${meta.runDir}/payload/b01.md`);
@@ -2246,8 +3085,37 @@ function formatSummary(input) {
 }
 
 // src/commands/note.ts
-import { readFile as readFile4 } from "node:fs/promises";
-import { createHash as createHash2 } from "node:crypto";
+import { readFile as readFile5 } from "node:fs/promises";
+import { createHash as createHash4 } from "node:crypto";
+
+// src/core/protectedSubjects.ts
+var PROTECTED_SUBJECTS = [
+  {
+    subject: "memory safety",
+    pattern: /\b(buffer (overflow|overrun|length|size)|overflows?|underflows?|out[- ]of[- ](bounds|range)|off[- ]by[- ]one|use[- ]after[- ]free|double[- ]free|null(ptr)?( pointer)? dereference|dangling|memory leak|allocation size)\b/i
+  },
+  {
+    subject: "concurrency",
+    pattern: /\b(race condition|data race|races?|racy|deadlocks?|livelocks?|mutex(es)?|locks?|locking|atomic(ally|ity)?|concurren(t|cy)|thread[- ]safe(ty)?|synchroni[sz](e|ed|ation)|reentran(t|cy))\b/i
+  },
+  {
+    subject: "declaration consistency",
+    pattern: /\b(declaration (does not|doesn't) match|mismatched declaration|declaration mismatch|missing extern|linkage)\b/i
+  },
+  {
+    subject: "behaviour or compatibility change",
+    pattern: /\b(backwards?[- ]compat\w*|breaking change|(in)?compatib\w*|no longer|wire format|serialized format|public (api|contract)|default (value )?(changed|changes)|changed default|error path)\b/i
+  },
+  {
+    subject: "unused parameter",
+    pattern: /\b(unused (parameter|argument)|(parameter|argument) is (never used|ignored))\b/i
+  }
+];
+function protectedSubject(finding) {
+  const text = `${finding.category}
+${finding.problem}`;
+  return PROTECTED_SUBJECTS.find((entry) => entry.pattern.test(text))?.subject;
+}
 
 // src/core/findingVerification.ts
 var VERIFICATION_METHODS = [
@@ -2288,7 +3156,7 @@ function fail(message) {
 }
 function fingerprint(path, evidence, problem) {
   const normalized = `${path}|${evidence.replace(/\s+/g, " ").trim()}|${problem.replace(/\s+/g, " ").trim().slice(0, 120)}`;
-  return createHash2("sha1").update(normalized).digest("hex").slice(0, 12);
+  return createHash4("sha1").update(normalized).digest("hex").slice(0, 12);
 }
 function validateVerification(raw, where) {
   if (raw === void 0) return void 0;
@@ -2367,8 +3235,11 @@ async function noteBatch(args) {
       throw new Error(`--except verdict must be one of ${VERDICTS.join(", ")}.`);
     }
   }
-  const existing = await store.readVerdicts();
-  const latest = new Map(existing.map((entry) => [entry.path, entry.verdict]));
+  const files = await store.readFiles();
+  const hashOf = new Map(files.map((f) => [f.path, f.diffHash]));
+  const latest = new Map(
+    [...currentVerdicts(files, await store.readVerdicts())].map(([path, v]) => [path, v.verdict])
+  );
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const additions = [];
   let unchanged = 0;
@@ -2384,10 +3255,12 @@ async function noteBatch(args) {
       unchanged++;
       continue;
     }
+    const diffHash = hashOf.get(path);
     additions.push({
       path,
       batch: batch.id,
       verdict: requested,
+      ...diffHash ? { diffHash } : {},
       at: now
     });
   }
@@ -2401,7 +3274,7 @@ async function noteBatch(args) {
 }
 async function note(args) {
   const store = await RunStore.open(args.dir);
-  const raw = await readFile4(args.file, "utf8");
+  const raw = await readFile5(args.file, "utf8");
   let input;
   try {
     input = JSON.parse(raw);
@@ -2423,11 +3296,13 @@ async function note(args) {
     if (!VERDICTS.includes(entry.verdict)) {
       fail(`verdicts[${index}]: "verdict" must be one of ${VERDICTS.join(", ")}.`);
     }
+    const diffHash = files.find((f) => f.path === path)?.diffHash;
     verdicts.push({
       path,
       batch: input.batch ?? 0,
       verdict: entry.verdict,
       note: entry.note,
+      ...diffHash ? { diffHash } : {},
       at: now
     });
   }
@@ -2441,6 +3316,7 @@ async function note(args) {
   await store.appendFindings(fresh);
   const corrected = await applyCorrections(store, input);
   const challenged = await applyChallenges(store, input, await store.readFindings());
+  const claims = await applyClaims(store, input, await store.readFindings());
   const retractIds = input.retract ?? [];
   let retracted = 0;
   if (retractIds.length > 0) {
@@ -2461,19 +3337,41 @@ async function note(args) {
   const bySeverity2 = /* @__PURE__ */ new Map();
   for (const f of fresh) bySeverity2.set(f.severity, (bySeverity2.get(f.severity) ?? 0) + 1);
   const lines = [
-    `recorded ${verdicts.length} verdict(s), ${fresh.length} finding(s)` + (duplicates > 0 ? ` (${duplicates} already recorded, ignored)` : "") + (retracted > 0 ? `, ${retracted} finding(s) retracted` : "") + (corrected.duplicates > 0 ? `, ${corrected.duplicates} marked duplicate` : "") + (corrected.reclassified > 0 ? `, ${corrected.reclassified} reclassified` : "") + (challenged.total > 0 ? `, ${challenged.total} challenge(s): ${challenged.confirmed} confirmed, ${challenged.refuted} refuted (retracted), ${challenged.uncertain} uncertain` : "")
+    `recorded ${verdicts.length} verdict(s), ${fresh.length} finding(s)` + (duplicates > 0 ? ` (${duplicates} already recorded, ignored)` : "") + (retracted > 0 ? `, ${retracted} finding(s) retracted` : "") + (corrected.duplicates > 0 ? `, ${corrected.duplicates} marked duplicate` : "") + (corrected.reclassified > 0 ? `, ${corrected.reclassified} reclassified` : "") + (challenged.total > 0 ? `, ${challenged.total} challenge(s): ${challenged.confirmed} confirmed, ${challenged.refuted} refuted (retracted), ${challenged.uncertain} uncertain` + (challenged.held > 0 ? ` (${challenged.held} refutation(s) of a protected subject held as uncertain)` : "") : "") + (claims.recorded > 0 ? `, ${claims.recorded} description claim(s)` : "") + (claims.none ? ", no checkable description claims" : "")
   ];
   if (fresh.length > 0) {
     lines.push(`  severities: ${[...bySeverity2].map(([s, n]) => `${s} x${n}`).join(", ")}`);
   }
-  const done = new Set((await store.readVerdicts()).map((v) => v.path));
+  const done = currentVerdicts(files, await store.readVerdicts());
   const covered = [...reviewable].filter((path) => done.has(path)).length;
   lines.push(`coverage: ${covered}/${reviewable.size} reviewable files have a verdict`);
   return lines.join("\n");
 }
+async function verifyChallengeEvidence(store, finding, entry, where) {
+  const text = typeof entry.evidence === "string" ? entry.evidence : "";
+  if (!text.trim()) {
+    fail(
+      `${where}: a refutation must quote the code that contradicts the claim in "evidence" (with "path" when it is not in ${finding.path}). If no line contradicts it, answer "uncertain".`
+    );
+  }
+  if (normalizeQuote(text) === normalizeQuote(finding.evidence)) {
+    fail(
+      `${where}: "evidence" repeats the finding's own quote. Quote the code that contradicts the claim: the guard, caller, type or comment you relied on.`
+    );
+  }
+  const path = (typeof entry.path === "string" && entry.path.trim() ? entry.path : finding.path).trim().replace(/^\//, "");
+  const meta = await store.meta();
+  const content = path === "intent.md" ? await readFile5(store.path("intent.md"), "utf8").catch(() => "") : await showFile(meta.repoRoot, meta.sourceSHA, path);
+  if (!content || locate(content, text) === void 0) {
+    fail(
+      `${where}: the quoted evidence is not in ${path} at ${meta.sourceSHA.slice(0, 10)}. Quote the contradicting code exactly, or answer "uncertain".`
+    );
+  }
+  return { path, text };
+}
 async function applyChallenges(store, input, all) {
   const entries = input.challenges ?? [];
-  const tally = { total: 0, confirmed: 0, refuted: 0, uncertain: 0 };
+  const tally = { total: 0, confirmed: 0, refuted: 0, uncertain: 0, held: 0 };
   if (entries.length === 0) return tally;
   const byId = new Map(all.map((f) => [f.id, f]));
   const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -2489,11 +3387,30 @@ async function applyChallenges(store, input, all) {
     if (finding.status === "retracted" || finding.status === "duplicate") {
       fail(`${where}: finding ${finding.id} is ${finding.status}, which is terminal.`);
     }
-    const challenge = { outcome: entry.outcome, detail, by: entry.by?.trim() || "unspecified", at: now };
-    byId.set(
-      finding.id,
-      entry.outcome === "refuted" ? { ...finding, challenge, status: "retracted", retractReason: detail } : { ...finding, challenge }
-    );
+    const evidence = entry.outcome === "refuted" || typeof entry.evidence === "string" && entry.evidence.trim() ? await verifyChallengeEvidence(store, finding, entry, where) : void 0;
+    const challenge = {
+      outcome: entry.outcome,
+      detail,
+      by: entry.by?.trim() || "unspecified",
+      at: now,
+      ...evidence ? { evidence } : {}
+    };
+    if (entry.outcome === "refuted") {
+      const subject = protectedSubject(finding);
+      if (subject) {
+        byId.set(finding.id, {
+          ...finding,
+          challenge: { ...challenge, outcome: "uncertain", heldFrom: "refuted", protectedSubject: subject }
+        });
+        tally.total++;
+        tally.uncertain++;
+        tally.held++;
+        continue;
+      }
+      byId.set(finding.id, { ...finding, challenge, status: "retracted", retractReason: detail });
+    } else {
+      byId.set(finding.id, { ...finding, challenge });
+    }
     tally.total++;
     tally[entry.outcome]++;
   }
@@ -2517,8 +3434,22 @@ async function applyCorrections(store, input) {
   for (const [index, entry] of duplicates.entries()) {
     const where = `duplicates[${index}]`;
     const finding = editable(entry?.id, where);
-    if (!Number.isInteger(entry.thread) || entry.thread <= 0) {
-      fail(`${where}: "thread" must be the id of the existing thread that covers it.`);
+    if (entry.of !== void 0) {
+      if (entry.thread !== void 0) fail(`${where}: give "thread" or "of", not both.`);
+      if (typeof entry.of !== "string" || entry.of === finding.id) {
+        fail(`${where}: "of" must be the id of another finding of this run that is kept.`);
+      }
+      editable(entry.of, `${where}.of`);
+      if (duplicates.some((other) => other?.id === entry.of)) {
+        fail(`${where}: finding ${entry.of} is itself marked duplicate in this file; keep one of the two.`);
+      }
+      byId.set(finding.id, { ...finding, status: "duplicate", dupOfFinding: entry.of });
+      continue;
+    }
+    if (!Number.isInteger(entry.thread) || (entry.thread ?? 0) <= 0) {
+      fail(
+        `${where}: "thread" must be the id of the existing thread that covers it, or "of" the id of the finding of this run that is kept.`
+      );
     }
     byId.set(finding.id, { ...finding, status: "duplicate", dupOfThread: entry.thread });
   }
@@ -2532,6 +3463,83 @@ async function applyCorrections(store, input) {
   }
   await store.replaceFindings(all.map((f) => byId.get(f.id)));
   return { duplicates: duplicates.length, reclassified: reclassify.length };
+}
+async function applyClaims(store, input, findings) {
+  const entries = input.claims ?? [];
+  if (input.noClaims !== void 0 && (typeof input.noClaims !== "string" || !input.noClaims.trim())) {
+    fail('"noClaims" must say why the description makes no concrete, checkable claim.');
+  }
+  const noneReason = typeof input.noClaims === "string" ? input.noClaims.trim() : void 0;
+  if (entries.length === 0 && noneReason === void 0) return { recorded: 0, none: false };
+  const intent = await readFile5(store.path("intent.md"), "utf8").catch(() => "");
+  if (!intent) fail("claims: this run has no intent.md, so there is no description to check.");
+  const meta = await store.meta();
+  const byFinding = new Map(findings.map((f) => [f.id, f]));
+  const ledger = await store.readClaims();
+  const byId = new Map(ledger.claims.map((claim) => [claim.id, claim]));
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  for (const [index, entry] of entries.entries()) {
+    const where = `claims[${index}]`;
+    const quote = typeof entry?.quote === "string" ? entry.quote.trim() : "";
+    if (!quote) fail(`${where}: "quote" is required \u2014 the claim as the author wrote it.`);
+    if (locate(intent, quote) === void 0) {
+      fail(`${where}: "quote" is not in intent.md. Copy the claim exactly as the author wrote it.`);
+    }
+    const status2 = entry.status;
+    if (!CLAIM_STATUSES.includes(status2)) {
+      fail(`${where}: "status" must be one of ${CLAIM_STATUSES.join(", ")}.`);
+    }
+    const detail = typeof entry.detail === "string" ? entry.detail.trim() : "";
+    if (!detail) fail(`${where}: "detail" is required \u2014 say what was checked.`);
+    let evidence;
+    const text = typeof entry.evidence === "string" ? entry.evidence : "";
+    if (text.trim()) {
+      const path = (typeof entry.path === "string" ? entry.path : "").trim().replace(/^\//, "");
+      if (!path) fail(`${where}: "path" is required with "evidence" \u2014 the file the code is in.`);
+      const content = await showFile(meta.repoRoot, meta.sourceSHA, path);
+      if (!content || locate(content, text) === void 0) {
+        fail(
+          `${where}: the quoted evidence is not in ${path} at ${meta.sourceSHA.slice(0, 10)}. Quote the code exactly.`
+        );
+      }
+      evidence = { path, text };
+    } else if (status2 === "holds") {
+      fail(
+        `${where}: a claim that holds must quote the code that keeps it in "evidence", with "path". If it cannot be checked from the code, record it as "unverifiable".`
+      );
+    }
+    const findingId = typeof entry.finding === "string" ? entry.finding.trim() : "";
+    const question = typeof entry.question === "string" ? entry.question.trim() : "";
+    if (findingId) {
+      const finding = byFinding.get(findingId);
+      if (!finding) fail(`${where}: "${findingId}" is not a recorded finding id.`);
+      if (finding.status === "retracted") {
+        fail(`${where}: finding ${findingId} is retracted and cannot support a claim.`);
+      }
+    }
+    if ((status2 === "partial" || status2 === "contradicted") && !findingId && !question) {
+      fail(
+        `${where}: a ${status2} claim must lead to a recorded "finding" (its id) or an open "question"; the author has to learn where the change falls short of the description.`
+      );
+    }
+    const claim = {
+      id: claimId(quote),
+      quote,
+      status: status2,
+      detail,
+      ...evidence ? { evidence } : {},
+      ...findingId ? { finding: findingId } : {},
+      ...question ? { question } : {},
+      by: entry.by?.trim() || "unspecified",
+      at: now
+    };
+    byId.set(claim.id, claim);
+  }
+  await store.writeClaims({
+    claims: [...byId.values()],
+    ...noneReason !== void 0 ? { none: { reason: noneReason, at: now } } : ledger.none ? { none: ledger.none } : {}
+  });
+  return { recorded: entries.length, none: noneReason !== void 0 };
 }
 
 // src/core/sarif.ts
@@ -2698,6 +3706,25 @@ function findDuplicateCandidates(finding, threads) {
   }
   return out.sort((a, b) => b.score - a.score).slice(0, 3);
 }
+function findOverlappingFindings(findings) {
+  const located = findings.filter((f) => typeof f.line === "number");
+  const pairs = [];
+  for (let i = 0; i < located.length; i++) {
+    for (let j = i + 1; j < located.length; j++) {
+      const a = located[i];
+      const b = located[j];
+      if (a.path !== b.path) continue;
+      const aEnd = a.endLine ?? a.line;
+      const bEnd = b.endLine ?? b.line;
+      const overlap = a.line <= bEnd && b.line <= aEnd;
+      const near = Math.abs(a.line - b.line) <= 3;
+      if (overlap || near && similarity(`${a.problem} ${a.fix}`, `${b.problem} ${b.fix}`) >= 0.3) {
+        pairs.push([a, b]);
+      }
+    }
+  }
+  return pairs;
+}
 async function finalize(args) {
   const store = await RunStore.open(args.dir);
   const meta = await store.meta();
@@ -2768,7 +3795,7 @@ async function finalize(args) {
     if (updated.status === "verified" && updated.challenge?.outcome === "uncertain") {
       updated.status = "unconfirmed";
       notes.push(
-        `  ${finding.id} (${finding.path}): the independent challenge was uncertain; report it under Open Questions, not Findings`
+        updated.challenge.heldFrom === "refuted" ? `  ${finding.id} (${finding.path}): a refutation of a protected subject (${updated.challenge.protectedSubject}) was held as uncertain; report it under Open Questions with both arguments` : `  ${finding.id} (${finding.path}): the independent challenge was uncertain; report it under Open Questions, not Findings`
       );
     }
     verified.push(updated);
@@ -2778,7 +3805,7 @@ async function finalize(args) {
   verified.splice(0, verified.length, ...settled);
   await store.replaceFindings(verified);
   const lastVerdict = /* @__PURE__ */ new Map();
-  for (const v of verdicts) lastVerdict.set(v.path, v.verdict);
+  for (const [path, v] of currentVerdicts(files, verdicts)) lastVerdict.set(path, v.verdict);
   const reviewableSet = new Set(reviewablePaths);
   const covered = reviewablePaths.filter((path) => lastVerdict.has(path)).length;
   const missing = reviewablePaths.filter((p) => !lastVerdict.has(p));
@@ -2792,18 +3819,26 @@ async function finalize(args) {
   const unchallenged = publishable.filter(
     (f) => challengeRequired(depth, f) && f.challenge === void 0
   );
+  const ledger = await store.readClaims();
+  const findingStatus = new Map(verified.map((f) => [f.id, f.status]));
+  const unsupportedClaims = ledger.claims.filter(
+    (claim) => claim.finding !== void 0 && (findingStatus.get(claim.finding) ?? "retracted") === "retracted"
+  );
+  const claimsMissing = claimsCheckRequired(meta) && ledger.claims.length === 0 && ledger.none === void 0;
   if (args.render) {
     if (args.format === "sarif") return { output: renderSarif(verified, meta), ok: true };
     if (args.format === "json") return { output: renderJson(verified, meta), ok: true };
-    return { output: renderFindings(verified, threads), ok: true };
+    return { output: renderFindings(verified, threads, ledger), ok: true };
   }
   const lines = [];
   lines.push(
     meta.scope === "ado-pr" ? `PR ${meta.prId} \xB7 iteration ${meta.iterationId} \xB7 ${meta.sourceSHA.slice(0, 10)}` : `${meta.scope} \xB7 ${meta.title} \xB7 ${meta.sourceSHA.slice(0, 10)}`
   );
   const preExisting = publishable.filter((f) => f.preExisting).length;
+  const retracted = verified.filter((f) => f.status === "retracted");
+  const refuted = retracted.filter((f) => f.challenge?.outcome === "refuted").length;
   lines.push(
-    `findings: ${publishable.length} verified` + (preExisting > 0 ? ` (${preExisting} pre-existing)` : "") + `, ${blocked.length} not publishable, ${unconfirmed.length} unconfirmed, ${suppressed.length} suppressed, ${verified.filter((f) => f.status === "duplicate").length} marked duplicate, ${verified.filter((f) => f.status === "retracted").length} retracted`
+    `findings: ${publishable.length} verified` + (preExisting > 0 ? ` (${preExisting} pre-existing)` : "") + `, ${blocked.length} not publishable, ${unconfirmed.length} unconfirmed, ${suppressed.length} suppressed, ${verified.filter((f) => f.status === "duplicate").length} marked duplicate, ${retracted.length} retracted` + (refuted > 0 ? ` (${refuted} refuted by challenge; state the count in the Summary)` : "")
   );
   if (suppressed.length > 0) {
     const reasons = /* @__PURE__ */ new Map();
@@ -2816,12 +3851,27 @@ async function finalize(args) {
     );
   }
   lines.push(`coverage: ${covered}/${reviewablePaths.length} reviewable files`);
+  if (ledger.claims.length > 0) {
+    const counts = claimCounts(ledger);
+    lines.push(
+      `claims: ${ledger.claims.length} checked \xB7 ${counts.holds} holds \xB7 ${counts.partial} partial \xB7 ${counts.contradicted} contradicted \xB7 ${counts.unverifiable} unverifiable` + (counts.unverifiable > 0 ? " (report the unverifiable ones as validation gaps)" : "")
+    );
+  } else if (ledger.none) {
+    lines.push(`claims: none checkable (${ledger.none.reason})`);
+  }
   if (validations.length > 0) {
     const passed = validations.filter((record) => record.exitCode === 0).length;
     const failed = validations.length - passed;
     lines.push(`validations: ${validations.length} recorded \xB7 ${passed} passed \xB7 ${failed} failed`);
     for (const record of validations.filter((item) => item.exitCode !== 0).slice(0, 5)) {
       lines.push(`  exit ${record.exitCode}: ${record.command.join(" ")}`);
+    }
+    const elsewhere = validations.filter((record) => record.checkout && !record.checkout.matchesSource);
+    if (elsewhere.length > 0) {
+      lines.push(
+        `  ${elsewhere.length} ran on other code than the reviewed revision; they are not evidence about the change (re-run with prr exec --record --at source):`
+      );
+      for (const record of elsewhere.slice(0, 5)) lines.push(`    ${record.command.join(" ")}`);
     }
   }
   if (notes.length > 0) {
@@ -2840,7 +3890,32 @@ async function finalize(args) {
     lines.push("possible duplicates of existing threads (decide, then re-note as duplicate):");
     lines.push(...dupHints.slice(0, 10));
   }
+  const overlaps = findOverlappingFindings([...publishable, ...unconfirmed]);
+  if (overlaps.length > 0) {
+    lines.push(
+      'possible duplicates within this run (same root cause? keep one and record {"duplicates": [{"id": "<dropped>", "of": "<kept>"}]}):'
+    );
+    lines.push(
+      ...overlaps.slice(0, 10).map(([a, b]) => `  ${a.id} (${a.path}:${a.line}) ~ ${b.id} (${b.path}:${b.line})`)
+    );
+  }
   let ok = true;
+  if (meta.scope === "working-tree") {
+    const drift = await worktreeDrift(meta.repoRoot, meta.baseSHA, files);
+    const moved = [
+      ...drift.changed.map((p) => `  changed since prepare: ${p}`),
+      ...drift.added.map((p) => `  new change since prepare: ${p}`),
+      ...drift.removed.map((p) => `  change undone since prepare: ${p}`)
+    ];
+    if (moved.length > 0) {
+      ok = false;
+      lines.push(
+        `BLOCKED: the working tree changed after prepare; re-run \`prr prepare --working-tree\` and review the changed files again:`
+      );
+      lines.push(...moved.slice(0, 20));
+      if (moved.length > 20) lines.push(`  ... and ${moved.length - 20} more`);
+    }
+  }
   if (missing.length > 0) {
     ok = false;
     lines.push(`BLOCKED: ${missing.length} reviewable file(s) have no verdict:`);
@@ -2861,7 +3936,30 @@ async function finalize(args) {
       ...unchallenged.slice(0, 10).map((f) => `  ${f.id} ${f.severity} ${f.path}:${f.line ?? "?"}`)
     );
   }
-  const result = buildResult(meta, verified, ok, covered, reviewablePaths.length);
+  if (claimsMissing) {
+    ok = false;
+    lines.push(
+      'BLOCKED: the description makes claims about the change that were not checked. Check each concrete claim against the code and record {"claims": [{"quote", "status", "detail", "evidence", "path", "finding" | "question"}]}, or {"noClaims": "reason"}, with prr note --file.'
+    );
+  }
+  if (unsupportedClaims.length > 0) {
+    ok = false;
+    lines.push(
+      `BLOCKED: ${unsupportedClaims.length} description claim(s) rest on a finding that was retracted or never recorded; check them again and re-record them:`
+    );
+    lines.push(
+      ...unsupportedClaims.slice(0, 10).map((claim) => `  ${claim.status} (finding ${claim.finding}): ${claim.quote.slice(0, 100)}`)
+    );
+  }
+  const result = buildResult(
+    meta,
+    verified,
+    ok,
+    covered,
+    reviewablePaths.length,
+    ledger,
+    files.length - reviewablePaths.length
+  );
   await store.writeResult(result);
   lines.push(
     `result: ${result.suggestedVerdict} \xB7 blocking ${result.blocking}` + (meta.riskTier ? ` \xB7 risk tier ${meta.riskTier.tier}` : "") + " (result.json)"
@@ -2871,7 +3969,7 @@ async function finalize(args) {
   );
   return { output: lines.join("\n"), ok };
 }
-function buildResult(meta, findings, ok, covered, total) {
+function buildResult(meta, findings, ok, covered, total, claims, notReviewed) {
   const verified = findings.filter((f) => f.status === "verified");
   const current = verified.filter((f) => !f.preExisting);
   const count = (severity) => current.filter((f) => f.severity === severity).length;
@@ -2888,6 +3986,7 @@ function buildResult(meta, findings, ok, covered, total) {
     depth: meta.depth ?? "standard",
     ok,
     coverage: { covered, total },
+    ...notReviewed !== void 0 ? { notReviewed } : {},
     counts: {
       critical: count("critical"),
       high: count("high"),
@@ -2904,7 +4003,8 @@ function buildResult(meta, findings, ok, covered, total) {
     },
     blocking,
     suggestedVerdict: !ok ? "incomplete" : blocking > 0 ? "request-changes" : doubtfulBlocking > 0 ? "needs-clarification" : "approve",
-    ...meta.riskTier ? { riskTier: meta.riskTier } : {}
+    ...meta.riskTier ? { riskTier: meta.riskTier } : {},
+    ...claims && claims.claims.length > 0 ? { claims: claimCounts(claims) } : {}
   };
 }
 function renderBlock(f) {
@@ -2921,7 +4021,15 @@ function renderBlock(f) {
   if (f.verification) {
     lines.push(`Verification (${f.verification.method}): ${f.verification.detail}`);
   }
-  if (f.challenge) lines.push(`Challenge (${f.challenge.outcome}): ${f.challenge.detail}`);
+  if (f.challenge) {
+    lines.push(`Challenge (${f.challenge.outcome}): ${f.challenge.detail}`);
+    if (f.challenge.evidence) {
+      lines.push(`Challenge evidence (\`${f.challenge.evidence.path}\`):`);
+      lines.push("```");
+      lines.push(f.challenge.evidence.text.trimEnd());
+      lines.push("```");
+    }
+  }
   if (f.fixedCode) {
     lines.push("Fixed code:");
     lines.push("```");
@@ -2930,14 +4038,18 @@ function renderBlock(f) {
   }
   return lines.join("\n");
 }
+function firstLine2(text) {
+  return text.trim().split("\n")[0].trim().slice(0, 160);
+}
 function bySeverity(a, b) {
   return SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) || a.path.localeCompare(b.path);
 }
-function renderFindings(findings, threads) {
+function renderFindings(findings, threads, claims) {
   const verified = findings.filter((f) => f.status === "verified");
   const current = verified.filter((f) => !f.preExisting).sort(bySeverity);
   const preExisting = verified.filter((f) => f.preExisting).sort(bySeverity);
   const unconfirmed = findings.filter((f) => f.status === "unconfirmed").sort(bySeverity);
+  const refuted = findings.filter((f) => f.status === "retracted" && f.challenge?.outcome === "refuted").sort(bySeverity);
   const suppressed = findings.filter((f) => f.status === "suppressed").length;
   const sections = [];
   if (current.length === 0) {
@@ -2954,9 +4066,24 @@ function renderFindings(findings, threads) {
   }
   if (unconfirmed.length > 0) {
     sections.push(
-      "#### For Open Questions (independent challenge was uncertain)\n\n" + unconfirmed.map((f) => `- \`${f.path}\` line ${f.line ?? "?"} (${f.severity}): ${f.problem} \u2014 challenge: ${f.challenge?.detail ?? ""}`).join("\n")
+      "#### For Open Questions (independent challenge was uncertain)\n\n" + unconfirmed.map((f) => {
+        const challenge = f.challenge;
+        const held = challenge?.heldFrom === "refuted" ? ` \u2014 refutation held (protected subject: ${challenge.protectedSubject}): ` : " \u2014 challenge: ";
+        const where = challenge?.evidence ? ` (evidence: \`${challenge.evidence.path}\`: \`${firstLine2(challenge.evidence.text)}\`)` : "";
+        return `- \`${f.path}\` line ${f.line ?? "?"} (${f.severity}): ${f.problem}${held}${challenge?.detail ?? ""}${where}`;
+      }).join("\n")
     );
   }
+  if (refuted.length > 0) {
+    sections.push(
+      "#### Retracted by independent challenge (not reported; count them in the Summary)\n\n" + refuted.map((f) => {
+        const evidence = f.challenge?.evidence;
+        const where = evidence ? ` (evidence: \`${evidence.path}\`: \`${firstLine2(evidence.text)}\`)` : "";
+        return `- \`${f.path}\` (${f.severity}): ${f.problem} \u2014 refuted: ${f.challenge?.detail ?? ""}${where}`;
+      }).join("\n")
+    );
+  }
+  if (claims) sections.push(...renderClaims(claims));
   const notes = [];
   if (suppressed > 0) {
     notes.push(`_${suppressed} verified finding(s) were suppressed by path thresholds or caps and are not listed._`);
@@ -2971,9 +4098,9 @@ ${notes.join("\n")}` : ""}`;
 }
 
 // src/commands/post.ts
-import { readFile as readFile5, writeFile as writeFile2 } from "node:fs/promises";
+import { readFile as readFile6, writeFile as writeFile3 } from "node:fs/promises";
 import { existsSync as existsSync3 } from "node:fs";
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 var SEVERITY_LABEL2 = {
   critical: "\u{1F534} **Critical**",
   high: "\u{1F7E0} **High**",
@@ -3018,10 +4145,10 @@ function commentBody(finding) {
 }
 function resultFooter(result) {
   const c = result.counts;
-  return `_prr result: ${result.suggestedVerdict} \xB7 critical ${c.critical} \xB7 high ${c.high} \xB7 medium ${c.medium} \xB7 low ${c.low} \xB7 pre-existing ${c.preExisting} \xB7 suppressed ${c.suppressed}` + (result.iterationId !== void 0 ? ` \xB7 iteration ${result.iterationId}` : "") + ` \xB7 ${result.sourceSHA.slice(0, 10)}_`;
+  return `_prr result: ${result.suggestedVerdict} \xB7 critical ${c.critical} \xB7 high ${c.high} \xB7 medium ${c.medium} \xB7 low ${c.low} \xB7 pre-existing ${c.preExisting} \xB7 suppressed ${c.suppressed} \xB7 coverage ${result.coverage.covered}/${result.coverage.total}` + (result.notReviewed !== void 0 ? ` \xB7 not reviewed ${result.notReviewed}` : "") + (result.iterationId !== void 0 ? ` \xB7 iteration ${result.iterationId}` : "") + ` \xB7 ${result.sourceSHA.slice(0, 10)}_`;
 }
 var SUMMARY_KEY = "__summary__";
-async function post(args) {
+async function postWithStatus(args) {
   const modes = [
     args.retract && args.retract.length > 0,
     args.updateSummary,
@@ -3046,11 +4173,11 @@ async function post(args) {
   const files = await store.readFiles();
   const threshold = SEVERITY_RANK[args.minSeverity ?? "high"];
   const ledgerPath = store.path("posted.json");
-  const ledger = existsSync3(ledgerPath) ? JSON.parse(await readFile5(ledgerPath, "utf8")) : {};
-  const saveLedger = () => writeFile2(ledgerPath, `${JSON.stringify(ledger, null, 2)}
+  const ledger = existsSync3(ledgerPath) ? JSON.parse(await readFile6(ledgerPath, "utf8")) : {};
+  const saveLedger = () => writeFile3(ledgerPath, `${JSON.stringify(ledger, null, 2)}
 `, "utf8");
   if (args.retract && args.retract.length > 0) {
-    return retractFindings({
+    return await retractFindings({
       args,
       client: new AdoClient({ org, project, repo: meta.repo }),
       findings,
@@ -3060,24 +4187,28 @@ async function post(args) {
     });
   }
   if (args.resolve && args.resolve.length > 0) {
-    return resolveThreads({
+    return await resolveThreads({
       args,
       client: new AdoClient({ org, project, repo: meta.repo }),
       store,
+      findings,
       ledger,
       prId,
       saveLedger
     });
   }
   if (args.updateSummary) {
-    return updateSummary({
-      args,
-      client: new AdoClient({ org, project, repo: meta.repo }),
-      store,
-      ledger,
-      prId,
-      saveLedger
-    });
+    return {
+      failures: 0,
+      output: await updateSummary({
+        args,
+        client: new AdoClient({ org, project, repo: meta.repo }),
+        store,
+        ledger,
+        prId,
+        saveLedger
+      })
+    };
   }
   const locatable = findings.filter(
     (f) => f.status === "verified" && typeof f.line === "number"
@@ -3106,9 +4237,26 @@ async function post(args) {
       lines2.push(`  ${f.severity} ${f.path}:${f.line} [${f.id}]`);
     }
     if (args.summaryFile) lines2.push("  + 1 summary comment");
-    return lines2.join("\n");
+    lines2.push(
+      `  (posting first checks that the pull request is still at the reviewed iteration ${meta.iterationId ?? "?"})`
+    );
+    return { output: lines2.join("\n"), failures: 0 };
   }
   const client = new AdoClient({ org, project, repo: meta.repo });
+  const freshnessLines = [];
+  const needsWrite = pending.length > 0 || args.summaryFile && ledger[SUMMARY_KEY] === void 0;
+  if (needsWrite) {
+    const freshness = await checkFreshness(client, prId, meta);
+    if (freshness.state === "closed") {
+      throw new Error(`Nothing was posted: ${freshness.detail}.`);
+    }
+    if (freshness.state === "stale" && !args.allowStale) {
+      throw new Error(
+        `Nothing was posted: ${freshness.detail}. The findings describe code the author may already have changed. Re-run \`prr prepare\` on the new iteration (use --since to review only the increment), or pass --allow-stale with the user's approval to post against the reviewed iteration.`
+      );
+    }
+    if (freshness.state !== "current") freshnessLines.push(`freshness ${freshness.state}: ${freshness.detail}`);
+  }
   const posted = [];
   const failed = [];
   for (const finding of pending) {
@@ -3123,7 +4271,9 @@ async function post(args) {
     await saveLedger();
   }
   let summaryLine = "";
-  if (args.summaryFile) {
+  if (args.summaryFile && failed.length > 0 && ledger[SUMMARY_KEY] === void 0) {
+    summaryLine = `summary withheld: ${failed.length} finding thread(s) failed to post. Re-run the same \`prr post\` command to retry them; posted threads are not repeated, and the summary follows.`;
+  } else if (args.summaryFile) {
     const content = await summaryContent(args.summaryFile, store);
     if (ledger[SUMMARY_KEY] !== void 0) {
       summaryLine = `summary comment already posted as thread ${ledger[SUMMARY_KEY]} (use --update-summary to append a correction)`;
@@ -3139,6 +4289,7 @@ async function post(args) {
     }
   }
   const lines = [`posted ${posted.length} thread(s) to PR ${prId}`];
+  lines.push(...freshnessLines);
   lines.push(...posted);
   if (summaryLine) lines.push(summaryLine);
   if (failed.length > 0) {
@@ -3163,7 +4314,30 @@ async function post(args) {
   if (terminalExcluded > 0) {
     lines.push(`${terminalExcluded} finding(s) were terminally excluded (duplicate or retracted).`);
   }
-  return lines.join("\n");
+  return { output: lines.join("\n"), failures: failed.length };
+}
+async function checkFreshness(client, prId, meta) {
+  try {
+    const [pr, iterations] = await Promise.all([client.getPullRequest(prId), client.listIterations(prId)]);
+    if (pr.status && pr.status !== "active") {
+      return { state: "closed", detail: `pull request ${prId} is ${pr.status}` };
+    }
+    const ids = iterations.map((it) => it.id).filter((id) => Number.isInteger(id));
+    if (ids.length === 0 || meta.iterationId === void 0) {
+      return { state: "unverified", detail: "the pull request reported no iterations to compare" };
+    }
+    const latest = Math.max(...ids);
+    if (latest > meta.iterationId) {
+      const head = iterations.find((it) => it.id === latest)?.sourceRefCommit?.commitId;
+      return {
+        state: "stale",
+        detail: `pull request ${prId} is at iteration ${latest}${head ? ` (${head.slice(0, 10)})` : ""}, but this review covers iteration ${meta.iterationId} (${meta.sourceSHA.slice(0, 10)})`
+      };
+    }
+    return { state: "current", detail: `iteration ${latest}` };
+  } catch (err) {
+    return { state: "unverified", detail: err.message.split("\n")[0].slice(0, 160) };
+  }
 }
 async function buildThread(meta, finding, file) {
   const line = finding.line;
@@ -3225,7 +4399,7 @@ async function retractFindings(ctx) {
       lines2.push(`  ${finding.severity} ${finding.path}:${finding.line} -> thread ${threadId}`);
     }
     lines2.push(...skipped);
-    return lines2.join("\n");
+    return { output: lines2.join("\n"), failures: 0 };
   }
   const done = [];
   const failed = [];
@@ -3251,7 +4425,7 @@ async function retractFindings(ctx) {
       "The summary comment may now be stale. Re-render it and run `prr post --update-summary`."
     );
   }
-  return lines.join("\n");
+  return { output: lines.join("\n"), failures: failed.length };
 }
 function retractionComment(finding) {
   return [
@@ -3297,10 +4471,10 @@ async function updateSummary(ctx) {
   return `summary correction appended to thread ${threadId} (content ${contentHash2})`;
 }
 function summaryHash(content) {
-  return createHash3("sha256").update(content).digest("hex").slice(0, 16);
+  return createHash5("sha256").update(content).digest("hex").slice(0, 16);
 }
 async function summaryContent(path, store) {
-  const text = (await readFile5(path, "utf8")).trimEnd();
+  const text = (await readFile6(path, "utf8")).trimEnd();
   const result = await store.readResult();
   return result ? `${text}
 
@@ -3309,12 +4483,12 @@ ${resultFooter(result)}
 `;
 }
 async function resolveThreads(ctx) {
-  const { args, client, store, ledger, prId, saveLedger } = ctx;
+  const { args, client, store, findings, ledger, prId, saveLedger } = ctx;
   const resolution = args.resolution ?? "fixed";
   if (resolution !== "fixed" && resolution !== "withdrawn") {
     throw new Error("--resolution must be fixed or withdrawn.");
   }
-  const custom = args.messageFile ? (await readFile5(args.messageFile, "utf8")).trim() : void 0;
+  const custom = args.messageFile ? (await readFile6(args.messageFile, "utf8")).trim() : void 0;
   const prior = new Map((await store.readPriorFindings()).map((p) => [p.threadId, p]));
   const meta = await store.meta();
   const planned = [];
@@ -3334,13 +4508,18 @@ async function resolveThreads(ctx) {
       skipped.push(`  thread ${threadId} \u2014 already ${entry.status}`);
       continue;
     }
+    const veto = await resolveVeto(entry, findings, meta, resolution, args.confirmFixed === true);
+    if (veto) {
+      skipped.push(`  thread ${threadId} \u2014 kept open: ${veto}`);
+      continue;
+    }
     planned.push({ threadId, findingId: entry.findingId, ...entry.path ? { path: entry.path } : {} });
   }
   if (args.dryRun) {
     const lines2 = [`dry run: ${planned.length} thread(s) would be resolved as ${resolution} on PR ${prId}`];
     for (const p of planned) lines2.push(`  thread ${p.threadId} (${p.path ?? "?"}, finding ${p.findingId})`);
     lines2.push(...skipped);
-    return lines2.join("\n");
+    return { output: lines2.join("\n"), failures: 0 };
   }
   const done = [];
   const failed = [];
@@ -3362,7 +4541,33 @@ async function resolveThreads(ctx) {
     lines.push(`failed ${failed.length}:`);
     lines.push(...failed);
   }
-  return lines.join("\n");
+  return { output: lines.join("\n"), failures: failed.length };
+}
+function isLive(finding) {
+  return finding.status !== "retracted" && finding.status !== "duplicate";
+}
+async function resolveVeto(entry, findings, meta, resolution, confirmFixed) {
+  const live = findings.filter(isLive);
+  if (live.some((f) => f.id === entry.findingId)) {
+    return `this run reports finding ${entry.findingId} again`;
+  }
+  const path = entry.currentPath ?? entry.path;
+  if (path && entry.evidence && entry.evidenceStillPresent) {
+    const content = await showFile(meta.repoRoot, meta.sourceSHA, path);
+    const at = content ? locate(content, entry.evidence) : void 0;
+    if (at && at !== "ambiguous") {
+      const overlapping = live.find(
+        (f) => f.path === path && typeof f.line === "number" && f.line <= at.endLine && (f.endLine ?? f.line) >= at.startLine
+      );
+      if (overlapping) {
+        return `finding ${overlapping.id} of this run sits on the same lines (${path}:${at.startLine})`;
+      }
+    }
+  }
+  if (resolution === "fixed" && entry.evidenceStillPresent === true && !confirmFixed) {
+    return `its quoted evidence is still in ${path ?? "the file"}; if you confirmed the defect is fixed elsewhere, re-run with --confirm-fixed`;
+  }
+  return void 0;
 }
 function resolutionComment(resolution, meta) {
   const where = meta.iterationId !== void 0 ? `iteration ${meta.iterationId} (${meta.sourceSHA.slice(0, 10)})` : meta.sourceSHA.slice(0, 10);
@@ -3371,6 +4576,9 @@ function resolutionComment(resolution, meta) {
 
 // src/commands/recordExec.ts
 import { spawn } from "node:child_process";
+import { mkdtemp as mkdtemp2, rm as rm2 } from "node:fs/promises";
+import { tmpdir as tmpdir2 } from "node:os";
+import { join as join5 } from "node:path";
 var MAX_CAPTURE_CHARS = 16e3;
 var SECRET_ENV_KEYS = [
   "AZURE_DEVOPS_EXT_PAT",
@@ -3379,6 +4587,18 @@ var SECRET_ENV_KEYS = [
   "GITHUB_TOKEN",
   "GH_TOKEN"
 ];
+var CREDENTIAL_ENV = /(^|_)(PAT|TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CONNECTION_?STRING)(_|$)|^SSH_AUTH_SOCK$/i;
+var DRAIN_GRACE_MS = 2e3;
+var KILL_GRACE_MS = 2e3;
+function childEnvironment(env) {
+  const out = {};
+  const withheld = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (SECRET_ENV_KEYS.includes(key) || CREDENTIAL_ENV.test(key)) withheld.push(key);
+    else out[key] = value;
+  }
+  return { env: out, withheld: withheld.sort() };
+}
 function redact(text) {
   let result = text;
   for (const key of SECRET_ENV_KEYS) {
@@ -3405,20 +4625,108 @@ async function recordExec(args) {
   }
   const store = await RunStore.open(args.dir);
   const meta = await store.meta();
-  const [executable, ...commandArgs] = args.command;
-  const started = Date.now();
-  const startedAt = new Date(started).toISOString();
-  const timeoutMs = Math.max(1, args.timeoutSeconds ?? 300) * 1e3;
+  const at = args.at ?? "checkout";
+  if (at !== "checkout" && at !== "source") throw new Error('--at must be "checkout" or "source".');
+  const ownTree = at === "source" && !isWorktree(meta.sourceSHA);
+  const cwd = ownTree ? await addSourceWorktree(meta.repoRoot, meta.sourceSHA) : meta.repoRoot;
+  try {
+    const checkout = await describeCheckout(cwd, meta, at);
+    const { env, withheld } = childEnvironment(process.env);
+    const started = Date.now();
+    const run2 = await runTree(args.command, cwd, env, Math.max(1, args.timeoutSeconds ?? 300) * 1e3);
+    const record = {
+      command: args.command.map(redact),
+      cwd: ownTree ? `(temporary worktree at ${meta.sourceSHA.slice(0, 10)})` : cwd,
+      sourceSHA: meta.sourceSHA,
+      checkout,
+      ...withheld.length > 0 ? { withheldEnv: withheld } : {},
+      startedAt: new Date(started).toISOString(),
+      durationMs: Date.now() - started,
+      exitCode: run2.exitCode,
+      timedOut: run2.timedOut,
+      stdout: truncate(redact(run2.stdout.trimEnd())),
+      stderr: truncate(redact(run2.stderr.trimEnd()))
+    };
+    await store.appendValidation(record);
+    const lines = [
+      `${meta.scope === "ado-pr" ? `PR ${meta.prId}` : meta.scope} \xB7 ${meta.sourceSHA.slice(0, 10)}`,
+      `validation: ${commandLabel(record.command)}`,
+      `exit ${run2.exitCode} \xB7 ${record.durationMs} ms${run2.timedOut ? " \xB7 timed out" : ""}`
+    ];
+    if (!checkout.matchesSource) {
+      lines.push(
+        `WARNING: ran on the checkout at ${checkout.head ? checkout.head.slice(0, 10) : "an unknown commit"}${checkout.dirty ? " with uncommitted changes" : ""}, not on the reviewed revision ${meta.sourceSHA.slice(0, 10)}. This result is not evidence about the change; re-run with --at source.`
+      );
+    }
+    if (withheld.length > 0) lines.push(`credentials withheld from the command: ${withheld.join(", ")}`);
+    lines.push(`recorded: ${store.path("validations.jsonl")}`);
+    return { output: lines.join("\n"), exitCode: run2.exitCode };
+  } finally {
+    if (ownTree) await removeSourceWorktree(meta.repoRoot, cwd);
+  }
+}
+async function describeCheckout(cwd, meta, at) {
+  const head = await run("git", ["rev-parse", "HEAD"], { cwd, allowFailure: true });
+  const status2 = await run("git", ["status", "--porcelain", "--untracked-files=no"], {
+    cwd,
+    allowFailure: true
+  });
+  const dirty = status2.length > 0;
+  const matchesSource = isWorktree(meta.sourceSHA) ? head === meta.baseSHA : head === meta.sourceSHA && !dirty;
+  return { at, ...head ? { head } : {}, dirty, matchesSource };
+}
+async function addSourceWorktree(repoRoot2, sha) {
+  const parent = await mkdtemp2(join5(tmpdir2(), "prr-exec-"));
+  const path = join5(parent, "source");
+  try {
+    await run("git", ["worktree", "add", "--detach", "--quiet", path, sha], { cwd: repoRoot2 });
+  } catch (err) {
+    await rm2(parent, { recursive: true, force: true });
+    throw new Error(`Cannot create a worktree at ${sha.slice(0, 10)}: ${err.message}`);
+  }
+  return path;
+}
+async function removeSourceWorktree(repoRoot2, path) {
+  await run("git", ["worktree", "remove", "--force", path], { cwd: repoRoot2, allowFailure: true });
+  await rm2(join5(path, ".."), { recursive: true, force: true });
+  await run("git", ["worktree", "prune"], { cwd: repoRoot2, allowFailure: true });
+}
+function runTree(command, cwd, env, timeoutMs) {
+  const [executable, ...commandArgs] = command;
+  const windows = process.platform === "win32";
   let stdout = "";
   let stderr = "";
   let timedOut = false;
-  const exitCode = await new Promise((resolve) => {
+  return new Promise((resolve4) => {
+    let settled = false;
+    let exitCode = null;
+    let drain;
     const child = spawn(executable, commandArgs, {
-      cwd: meta.repoRoot,
-      env: process.env,
+      cwd,
+      env,
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: !windows
     });
+    const killTree = (signal) => {
+      if (child.pid === void 0) return;
+      if (windows) {
+        spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }).on("error", () => {
+        });
+        return;
+      }
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+      }
+    };
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (drain) clearTimeout(drain);
+      resolve4({ exitCode: timedOut ? 124 : code, timedOut, stdout, stderr });
+    };
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
@@ -3430,43 +4738,532 @@ async function recordExec(args) {
     child.on("error", (err) => {
       stderr += `${err.message}
 `;
-      resolve(127);
+      finish(127);
     });
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
+      killTree("SIGTERM");
+      setTimeout(() => killTree("SIGKILL"), KILL_GRACE_MS).unref();
     }, timeoutMs);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve(timedOut ? 124 : code ?? 1);
+    child.on("exit", (code) => {
+      exitCode = code;
+      killTree("SIGTERM");
+      drain = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(exitCode ?? 1);
+      }, DRAIN_GRACE_MS);
     });
+    child.on("close", (code) => finish(code ?? exitCode ?? 1));
   });
-  const record = {
-    command: args.command.map(redact),
-    cwd: meta.repoRoot,
-    sourceSHA: meta.sourceSHA,
-    startedAt,
-    durationMs: Date.now() - started,
-    exitCode,
-    timedOut,
-    stdout: truncate(redact(stdout.trimEnd())),
-    stderr: truncate(redact(stderr.trimEnd()))
-  };
-  await store.appendValidation(record);
+}
+
+// src/commands/eval.ts
+import { readFile as readFile8 } from "node:fs/promises";
+import { dirname, resolve as resolve3 } from "node:path";
+
+// src/eval/score.ts
+var SEVERITIES3 = ["critical", "high", "medium", "low"];
+function parseTruth(text, source) {
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${source} is not valid JSON: ${err.message}`);
+  }
+  const file = raw;
+  if (typeof raw !== "object" || raw === null || !Array.isArray(file.defects)) {
+    throw new Error(`${source} must be an object with a "defects" array.`);
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const defects = file.defects.map((entry, i) => {
+    const d = entry;
+    const where = `${source}: defects[${i}]`;
+    if (typeof d.id !== "string" || !d.id.trim()) throw new Error(`${where}: "id" is required.`);
+    if (seen.has(d.id)) throw new Error(`${where}: duplicate id "${d.id}".`);
+    seen.add(d.id);
+    if (typeof d.path !== "string" || !d.path.trim()) throw new Error(`${where}: "path" is required.`);
+    if (typeof d.description !== "string" || !d.description.trim()) {
+      throw new Error(`${where}: "description" is required.`);
+    }
+    const hasEvidence = typeof d.evidence === "string" && d.evidence.trim().length > 0;
+    const hasLines = Number.isInteger(d.startLine) && d.startLine > 0;
+    if (hasEvidence === hasLines) {
+      throw new Error(`${where}: give exactly one of "evidence" or "startLine".`);
+    }
+    if (d.endLine !== void 0 && (!hasLines || !Number.isInteger(d.endLine) || d.endLine < d.startLine)) {
+      throw new Error(`${where}: "endLine" needs a "startLine" and must not precede it.`);
+    }
+    if (d.severity !== void 0 && !SEVERITIES3.includes(d.severity)) {
+      throw new Error(`${where}: "severity" must be one of ${SEVERITIES3.join(", ")}.`);
+    }
+    return {
+      id: d.id,
+      path: d.path.replace(/^\//, ""),
+      description: d.description,
+      ...hasEvidence ? { evidence: d.evidence } : {},
+      ...hasLines ? { startLine: d.startLine } : {},
+      ...hasLines ? { endLine: d.endLine ?? d.startLine } : {},
+      ...d.severity ? { severity: d.severity } : {},
+      ...typeof d.category === "string" ? { category: d.category } : {}
+    };
+  });
+  return { ...typeof file.name === "string" ? { name: file.name } : {}, defects };
+}
+async function locateDefects(defects, read) {
+  const located = [];
+  for (const defect of defects) {
+    if (defect.evidence === void 0) {
+      located.push({ ...defect, startLine: defect.startLine, endLine: defect.endLine ?? defect.startLine });
+      continue;
+    }
+    const content = await read(defect.path);
+    const hit = content ? locate(content, defect.evidence) : void 0;
+    if (!hit || hit === "ambiguous") {
+      throw new Error(
+        `truth defect ${defect.id}: evidence is ${hit === "ambiguous" ? "ambiguous" : "not found"} in ${defect.path} at the reviewed revision; fix the truth file.`
+      );
+    }
+    located.push({ ...defect, startLine: hit.startLine, endLine: hit.endLine });
+  }
+  return located;
+}
+function bucketOf(finding) {
+  switch (finding.status) {
+    case "verified":
+      return "reported";
+    case "unconfirmed":
+      return "open-question";
+    case "retracted":
+      return finding.challenge?.outcome === "refuted" ? "refuted-by-challenge" : "retracted";
+    case "suppressed":
+      return "suppressed";
+    case "duplicate":
+      return "duplicate";
+    default:
+      return "not-publishable";
+  }
+}
+function distance(f, d) {
+  const start = f.line;
+  const end = f.endLine ?? start;
+  if (end < d.startLine) return d.startLine - end;
+  if (start > d.endLine) return start - d.endLine;
+  return 0;
+}
+function hits(f, d, tolerance) {
+  return f.path === d.path && f.line !== void 0 && distance(f, d) <= tolerance;
+}
+var MISS_ORDER = [
+  "refuted-by-challenge",
+  "open-question",
+  "suppressed",
+  "duplicate",
+  "retracted",
+  "not-publishable"
+];
+function ratio(numerator, denominator) {
+  return denominator === 0 ? null : numerator / denominator;
+}
+function f1Of(precision, recall) {
+  if (recall === null) return null;
+  if (precision === null) return 0;
+  return precision + recall === 0 ? 0 : 2 * precision * recall / (precision + recall);
+}
+function scoreCase(name, findings, defects, tolerance = 3) {
+  const reported = findings.filter((f) => bucketOf(f) === "reported");
+  const pairs = [];
+  for (const f of reported) {
+    for (const d of defects) {
+      if (hits(f, d, tolerance)) pairs.push({ f, d, dist: distance(f, d) });
+    }
+  }
+  pairs.sort((a, b) => a.dist - b.dist || a.d.id.localeCompare(b.d.id) || a.f.id.localeCompare(b.f.id));
+  const usedFindings = /* @__PURE__ */ new Set();
+  const matched = /* @__PURE__ */ new Map();
+  for (const { f, d } of pairs) {
+    if (usedFindings.has(f.id) || matched.has(d.id)) continue;
+    usedFindings.add(f.id);
+    matched.set(d.id, f);
+  }
+  const truePositives = defects.filter((d) => matched.has(d.id)).map((d) => ({ defect: d, finding: matched.get(d.id) }));
+  const unpaired = reported.filter((f) => !usedFindings.has(f.id));
+  const duplicateHits = unpaired.filter((f) => defects.some((d) => hits(f, d, tolerance)));
+  const falsePositives = unpaired.filter((f) => !defects.some((d) => hits(f, d, tolerance)));
+  const others = findings.filter((f) => bucketOf(f) !== "reported");
+  const missed = defects.filter((d) => !matched.has(d.id)).map((d) => {
+    const near = others.filter((f) => hits(f, d, tolerance)).sort(
+      (a, b) => MISS_ORDER.indexOf(bucketOf(a)) - MISS_ORDER.indexOf(bucketOf(b)) || distance(a, d) - distance(b, d)
+    )[0];
+    return near ? { defect: d, outcome: bucketOf(near), findingId: near.id } : { defect: d, outcome: "not-found" };
+  });
+  const severityMismatches = truePositives.filter(({ defect, finding }) => defect.severity !== void 0 && defect.severity !== finding.severity).map(({ defect, finding }) => ({
+    defectId: defect.id,
+    expected: defect.severity,
+    reported: finding.severity
+  }));
+  const tp = truePositives.length;
+  const precision = ratio(tp, tp + falsePositives.length);
+  const recall = ratio(tp, defects.length);
+  const openQuestionHits = missed.filter((m) => m.outcome === "open-question").length;
   return {
-    output: [
-      `${meta.scope === "ado-pr" ? `PR ${meta.prId}` : meta.scope} \xB7 ${meta.sourceSHA.slice(0, 10)}`,
-      `validation: ${commandLabel(record.command)}`,
-      `exit ${exitCode} \xB7 ${record.durationMs} ms${timedOut ? " \xB7 timed out" : ""}`,
-      `recorded: ${store.path("validations.jsonl")}`
-    ].join("\n"),
-    exitCode
+    name,
+    defects: defects.length,
+    reported: reported.length,
+    truePositives,
+    falsePositives,
+    duplicateHits,
+    missed,
+    severityMismatches,
+    precision,
+    recall,
+    f1: f1Of(precision, recall),
+    recallWithOpenQuestions: ratio(tp + openQuestionHits, defects.length)
   };
+}
+function aggregate(scores) {
+  const missedBy = Object.fromEntries(
+    [...MISS_ORDER, "not-found"].map((outcome) => [outcome, 0])
+  );
+  let defects = 0;
+  let reported = 0;
+  let tp = 0;
+  let fp = 0;
+  let dup = 0;
+  for (const score of scores) {
+    defects += score.defects;
+    reported += score.reported;
+    tp += score.truePositives.length;
+    fp += score.falsePositives.length;
+    dup += score.duplicateHits.length;
+    for (const miss of score.missed) missedBy[miss.outcome]++;
+  }
+  const precision = ratio(tp, tp + fp);
+  const recall = ratio(tp, defects);
+  return {
+    cases: scores.length,
+    defects,
+    reported,
+    truePositives: tp,
+    falsePositives: fp,
+    duplicateHits: dup,
+    missedBy,
+    precision,
+    recall,
+    f1: f1Of(precision, recall),
+    recallWithOpenQuestions: ratio(tp + missedBy["open-question"], defects)
+  };
+}
+function pct(value) {
+  return value === null ? "n/a" : value.toFixed(2);
+}
+function range(d) {
+  return d.startLine === d.endLine ? `${d.startLine}` : `${d.startLine}-${d.endLine}`;
+}
+var MISS_LABEL = {
+  "refuted-by-challenge": "found, then refuted by the challenge",
+  "open-question": "found, held as an Open Question",
+  suppressed: "found, suppressed by a threshold or cap",
+  duplicate: "found, marked duplicate of an existing thread",
+  retracted: "found, then retracted",
+  "not-publishable": "found, but evidence did not verify or locate",
+  "not-found": "not found"
+};
+function renderCase(score) {
+  const lines = [
+    `case ${score.name}`,
+    `defects ${score.defects} \xB7 reported ${score.reported} \xB7 TP ${score.truePositives.length} \xB7 FP ${score.falsePositives.length} \xB7 duplicate hits ${score.duplicateHits.length} \xB7 missed ${score.missed.length}`,
+    `precision ${pct(score.precision)} \xB7 recall ${pct(score.recall)} \xB7 F1 ${pct(score.f1)} \xB7 recall incl. open questions ${pct(score.recallWithOpenQuestions)}`
+  ];
+  if (score.missed.length > 0) {
+    lines.push("missed:");
+    for (const miss of score.missed) {
+      lines.push(
+        `  ${miss.defect.id} ${miss.defect.path}:${range(miss.defect)} \u2014 ${MISS_LABEL[miss.outcome]}` + (miss.findingId ? ` (finding ${miss.findingId})` : "") + ` \u2014 ${miss.defect.description}`
+      );
+    }
+  }
+  if (score.falsePositives.length > 0) {
+    lines.push("false positives:");
+    for (const f of score.falsePositives) {
+      lines.push(`  ${f.id} ${f.severity} ${f.path}:${f.line ?? "?"} \u2014 ${f.problem.slice(0, 160)}`);
+    }
+  }
+  if (score.severityMismatches.length > 0) {
+    lines.push(
+      `severity differs: ${score.severityMismatches.map((m) => `${m.defectId} expected ${m.expected}, reported ${m.reported}`).join("; ")}`
+    );
+  }
+  return lines.join("\n");
+}
+function renderAggregate(total) {
+  const misses = Object.entries(total.missedBy).filter(([, n]) => n > 0).map(([outcome, n]) => `${n} ${MISS_LABEL[outcome]}`);
+  return [
+    `total over ${total.cases} case(s)`,
+    `defects ${total.defects} \xB7 reported ${total.reported} \xB7 TP ${total.truePositives} \xB7 FP ${total.falsePositives} \xB7 duplicate hits ${total.duplicateHits}`,
+    `precision ${pct(total.precision)} \xB7 recall ${pct(total.recall)} \xB7 F1 ${pct(total.f1)} \xB7 recall incl. open questions ${pct(total.recallWithOpenQuestions)}`,
+    ...misses.length > 0 ? [`missed: ${misses.join("; ")}`] : []
+  ].join("\n");
+}
+
+// src/eval/cases.ts
+import { cp, mkdir as mkdir2, readFile as readFile7, readdir as readdir2, rm as rm3 } from "node:fs/promises";
+import { existsSync as existsSync4 } from "node:fs";
+import { join as join6, resolve as resolve2, sep } from "node:path";
+async function readCase(caseDir) {
+  const path = join6(caseDir, "case.json");
+  const text = await readFile7(path, "utf8");
+  const truth = parseTruth(text, path);
+  const raw = JSON.parse(text);
+  if (typeof raw.name !== "string" || !raw.name.trim()) throw new Error(`${path}: "name" is required.`);
+  if (typeof raw.intent !== "string" || !raw.intent.trim()) {
+    throw new Error(`${path}: "intent" is required; it becomes the commit message under review.`);
+  }
+  if (raw.delete !== void 0 && (!Array.isArray(raw.delete) || raw.delete.some((p) => typeof p !== "string"))) {
+    throw new Error(`${path}: "delete" must be an array of paths.`);
+  }
+  return {
+    ...truth,
+    name: raw.name,
+    intent: raw.intent,
+    ...typeof raw.description === "string" ? { description: raw.description } : {},
+    ...raw.delete ? { delete: raw.delete } : {}
+  };
+}
+var FIXED_IDENTITY = {
+  GIT_AUTHOR_NAME: "eval",
+  GIT_AUTHOR_EMAIL: "eval@example.com",
+  GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+  GIT_COMMITTER_NAME: "eval",
+  GIT_COMMITTER_EMAIL: "eval@example.com",
+  GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z"
+};
+async function setupCase(caseDir, target) {
+  const spec = await readCase(caseDir);
+  const base = join6(caseDir, "base");
+  const head = join6(caseDir, "head");
+  if (!existsSync4(base)) throw new Error(`${caseDir} has no base/ directory.`);
+  if (existsSync4(target) && (await readdir2(target)).length > 0) {
+    throw new Error(`${target} is not empty; choose a new directory for the case repository.`);
+  }
+  await mkdir2(target, { recursive: true });
+  const git = (args) => run("git", args, { cwd: target, env: FIXED_IDENTITY });
+  await git(["init", "-q", "-b", "main"]);
+  await git(["config", "core.autocrlf", "false"]);
+  await cp(base, target, { recursive: true });
+  await git(["add", "-A"]);
+  await git(["-c", "commit.gpgsign=false", "commit", "-q", "-m", `Base for ${spec.name}`]);
+  await git(["checkout", "-q", "-b", "feature"]);
+  if (existsSync4(head)) await cp(head, target, { recursive: true });
+  for (const path of spec.delete ?? []) {
+    const full = resolve2(target, path);
+    if (!full.startsWith(resolve2(target) + sep)) throw new Error(`delete path escapes the case: ${path}`);
+    await rm3(full, { force: true });
+  }
+  await git(["add", "-A"]);
+  await git(["-c", "commit.gpgsign=false", "commit", "-q", "-m", spec.intent]);
+  return target;
+}
+
+// src/commands/eval.ts
+async function scoreOne(truthPath, dir, tolerance) {
+  const truth = parseTruth(await readFile8(truthPath, "utf8"), truthPath);
+  const store = await RunStore.open(dir);
+  const meta = await store.meta();
+  const findings = await store.readFindings();
+  if (!await store.readResult() || findings.some((f) => f.status === "candidate")) {
+    throw new Error(`${store.dir} has findings finalize has not processed; run \`prr finalize\` first.`);
+  }
+  const read = (path) => showFile(meta.repoRoot, meta.sourceSHA, path);
+  const defects = await locateDefects(truth.defects, read);
+  const located = await Promise.all(
+    findings.map(async (f) => {
+      if (f.line !== void 0) return f;
+      const content = await read(f.path);
+      const hit = content ? locate(content, f.evidence) : void 0;
+      return hit && hit !== "ambiguous" ? { ...f, line: hit.startLine, endLine: hit.endLine } : f;
+    })
+  );
+  return scoreCase(truth.name ?? truthPath, located, defects, tolerance);
+}
+async function evalScore(args) {
+  const tolerance = args.tolerance ?? 3;
+  if (!Number.isInteger(tolerance) || tolerance < 0) {
+    throw new Error("--tolerance must be a non-negative integer number of lines.");
+  }
+  const scores = [];
+  if (args.manifest) {
+    const manifestPath = resolve3(args.manifest);
+    const raw = JSON.parse(await readFile8(manifestPath, "utf8"));
+    if (!Array.isArray(raw.cases) || raw.cases.length === 0) {
+      throw new Error(`${args.manifest} must hold a non-empty "cases" array of {"truth", "dir"}.`);
+    }
+    const root = dirname(manifestPath);
+    for (const [i, entry] of raw.cases.entries()) {
+      const c = entry;
+      if (typeof c.truth !== "string" || typeof c.dir !== "string") {
+        throw new Error(`${args.manifest}: cases[${i}] needs "truth" and "dir".`);
+      }
+      scores.push(await scoreOne(resolve3(root, c.truth), resolve3(root, c.dir), tolerance));
+    }
+  } else {
+    if (!args.truth) throw new Error("`prr eval score` needs --truth <file> or --manifest <file>.");
+    scores.push(await scoreOne(args.truth, args.dir, tolerance));
+  }
+  const total = scores.length > 1 ? aggregate(scores) : void 0;
+  if (args.format === "json") {
+    return JSON.stringify({ tolerance, cases: scores, ...total ? { total } : {} }, null, 2);
+  }
+  return [
+    ...scores.map(renderCase),
+    ...total ? [renderAggregate(total)] : [],
+    `(matching: same file, line ranges within ${tolerance} line(s); duplicate hits count as neither TP nor FP)`
+  ].join("\n\n");
+}
+async function evalSetup(caseDir, target) {
+  const repo = await setupCase(caseDir, target);
+  return [
+    `case repository: ${repo} (branch feature, base main)`,
+    "next:",
+    `  cd ${repo}`,
+    "  review it with the skill, starting from: prr prepare --branch main",
+    `  then: prr eval score --truth ${resolve3(caseDir, "case.json")}`
+  ].join("\n");
+}
+
+// src/commands/inspect.ts
+var DEFAULT_CONTEXT_LINES = 120;
+var MAX_CONTEXT_LINES = 500;
+var MAX_LINE_CHARS = 400;
+var MAX_CONTEXT_CHARS = 4e4;
+var MAX_DIFF_LINES = 1e3;
+function parseSide(value) {
+  if (value === void 0 || value === "source") return "source";
+  if (value === "base") return "base";
+  throw new Error(`--rev must be "source" or "base", not "${value}".`);
+}
+function revisionOf(meta, side) {
+  return side === "base" ? meta.baseSHA : meta.sourceSHA;
+}
+function sideLabel(meta, side) {
+  const sha = revisionOf(meta, side).slice(0, 10);
+  return side === "base" ? `base ${sha} (pre-change; not an anchor)` : sha;
+}
+async function readContext(args) {
+  const store = await RunStore.open(args.dir);
+  const meta = await store.meta();
+  const side = args.side ?? "source";
+  let path = args.path.replace(/^\//, "");
+  const rev = revisionOf(meta, side);
+  if (await pathKind(meta.repoRoot, rev, path) === "directory") {
+    throw new Error(
+      `${path} is a directory at ${side} ${rev.slice(0, 10)}; pass a file path (prr grep <symbol> --path <dir> --files-only lists files that mention a symbol).`
+    );
+  }
+  let content = await showFile(meta.repoRoot, rev, path);
+  if (!content && side === "base") {
+    const renamed = (await store.readFiles()).find((f) => f.path === path && f.oldPath);
+    if (renamed?.oldPath) {
+      content = await showFile(meta.repoRoot, rev, renamed.oldPath);
+      if (content) path = renamed.oldPath;
+    }
+  }
+  if (!content) {
+    if (await pathKind(meta.repoRoot, rev, path) === "file") return `${path} @ ${sideLabel(meta, side)} is empty`;
+    throw new Error(`${path} does not exist at ${side} ${rev.slice(0, 10)}.`);
+  }
+  const lines = content.split("\n");
+  const start = Math.max(1, args.start ?? 1);
+  const requestedEnd = args.end ?? start + DEFAULT_CONTEXT_LINES - 1;
+  let end = Math.min(lines.length, requestedEnd, start + MAX_CONTEXT_LINES - 1);
+  const slice = [];
+  let chars = 0;
+  let clipped = 0;
+  for (let n = start; n <= end; n++) {
+    let line = lines[n - 1];
+    if (line.length > MAX_LINE_CHARS) {
+      line = `${line.slice(0, MAX_LINE_CHARS)} \u2026 [${line.length - MAX_LINE_CHARS} more chars]`;
+      clipped++;
+    }
+    const rendered = `${String(n).padStart(5, " ")} ${line}`;
+    if (slice.length > 0 && chars + rendered.length > MAX_CONTEXT_CHARS) {
+      end = n - 1;
+      break;
+    }
+    slice.push(rendered);
+    chars += rendered.length + 1;
+  }
+  const notes = [];
+  if (end < lines.length) notes.push(`... ${lines.length - end} more line(s); continue with --start ${end + 1}`);
+  if (clipped > 0) notes.push(`(${clipped} long line(s) shortened; quote evidence from the shown part only)`);
+  const suffix = notes.length > 0 ? `
+${notes.join("\n")}` : "";
+  return `${path} @ ${sideLabel(meta, side)} lines ${start}-${end} of ${lines.length}
+${slice.join("\n")}${suffix}`;
+}
+async function searchRevision(args) {
+  const store = await RunStore.open(args.dir);
+  const meta = await store.meta();
+  const side = args.side ?? "source";
+  const rev = revisionOf(meta, side);
+  const max = args.max ?? 100;
+  const opts = {
+    regex: args.regex === true,
+    ...args.path ? { pathspec: [args.path] } : {},
+    max
+  };
+  const at = sideLabel(meta, side);
+  const mode = args.regex ? "regex" : "literal";
+  const scope = args.path ? ` in ${args.path}` : "";
+  if (args.filesOnly) {
+    const { files, truncated: truncated2 } = await grepFilesAtRev(meta.repoRoot, rev, args.pattern, opts);
+    if (files.length === 0) return noMatch(args.pattern, mode, scope, at);
+    const header2 = `${files.length} file(s) match ${JSON.stringify(args.pattern)} (${mode})${scope} at ${at}`;
+    return truncated2 ? `${header2} (capped at ${max}; narrow with --path)
+${files.join("\n")}` : `${header2}
+${files.join("\n")}`;
+  }
+  const { matches, truncated } = await grepAtRev(meta.repoRoot, rev, args.pattern, opts);
+  if (matches.length === 0) return noMatch(args.pattern, mode, scope, at);
+  const lines = matches.map((m) => `${m.path}:${m.line}: ${m.text.slice(0, 200)}`);
+  const header = `${matches.length} match(es) for ${JSON.stringify(args.pattern)} (${mode})${scope} at ${at}`;
+  return truncated ? `${header} (capped at ${max}; narrow with --path or --files-only)
+${lines.join("\n")}` : `${header}
+${lines.join("\n")}`;
+}
+function noMatch(pattern, mode, scope, at) {
+  const hint = mode === "literal" && /[\\^$.|?*+()[\]{}]/.test(pattern) ? "; the pattern was matched literally, pass --regex to use it as a regular expression" : "";
+  return `no ${mode} match for ${JSON.stringify(pattern)}${scope} at ${at}${hint}`;
+}
+async function changedFileDiff(args) {
+  const store = await RunStore.open(args.dir);
+  const meta = await store.meta();
+  const path = args.path.replace(/^\//, "");
+  const files = await store.readFiles();
+  const file = files.find((f) => f.path === path || f.oldPath === path);
+  if (!file) {
+    throw new Error(
+      `${path} is not a changed file in this review. Use \`prr context --path ${path}\` to read unchanged code.`
+    );
+  }
+  if (file.reason === "secret-path" || file.binary) {
+    throw new Error(`${file.path} was withheld from review (${file.reason}); its diff is not shown.`);
+  }
+  const batch = (await store.readBatches()).find((b) => b.files.includes(file.path));
+  const where = batch ? `batch ${batch.id}` : `not reviewed (${file.reason})`;
+  const renamed = file.oldPath && file.oldPath !== file.path ? ` from ${file.oldPath}` : "";
+  const annotated = annotateDiff(
+    await fileDiff(meta.repoRoot, meta.baseSHA, meta.sourceSHA, file.path)
+  ).split("\n");
+  const shown = annotated.slice(0, MAX_DIFF_LINES);
+  const header = `${file.path} \xB7 ${file.status}${renamed} +${file.adds} -${file.dels} \xB7 ${where} \xB7 source ${meta.sourceSHA.slice(0, 10)}`;
+  const suffix = annotated.length > shown.length ? `
+... ${annotated.length - shown.length} more diff line(s); read the rest with prr context` : "";
+  return `${header}
+${shown.join("\n")}${suffix}`;
 }
 
 // src/cli.ts
-var DEFAULT_CONTEXT_LINES = 120;
-var MAX_CONTEXT_LINES = 500;
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -3523,6 +5320,7 @@ Usage:
   prr prepare <pr-url|pr-id> [--repo <path>] [--iteration <n>] [--since <n>]
                              [--depth quick|standard|deep] [--max-files <n>]
                              [--max-tokens <n>] [--rule <path>] [--reset]
+                             [--intent-file <requirements.md>]
   prr prepare --branch <base-ref> [...]
   prr prepare --working-tree [...]
       Pin the revisions, triage every changed file, build risk-ordered batches
@@ -3533,12 +5331,15 @@ Usage:
       messages), guidance.md (AGENTS.md / CLAUDE.md / REVIEW.md from the base
       revision), prior-findings.json (threads posted by earlier prr runs) and a
       suggested risk tier. Rules and guidance are always read from the base
-      revision, never from the change under review.
+      revision, never from the change under review. --intent-file adds a local
+      file of requirements or acceptance criteria to intent.md.
 
   prr note --file <path.json> [--dir <run>]
       Record file verdicts, candidate findings, independent challenges
       ({"challenges": [...]}), duplicates ({"duplicates": [...]}), severity
-      corrections ({"reclassify": [...]}) and retractions from a JSON file.
+      corrections ({"reclassify": [...]}), retractions, and description claims
+      checked against the code ({"claims": [...]} or {"noClaims": "reason"})
+      from a JSON file.
 
   prr note --batch <n> --all-clean [--except <path>=findings|cross-batch,...]
            [--dir <run>]
@@ -3548,27 +5349,42 @@ Usage:
   prr finalize [--render] [--format md|sarif|json|result] [--dir <run>]
       Verify every finding's evidence against the source revision, resolve its
       line, apply path thresholds and caps, require independent challenges for
-      blocking findings, check coverage, and write result.json. --render prints
-      the findings; --format result prints result.json.
+      blocking findings and a check of the description's claims, check
+      coverage, and write result.json. --render prints the findings and the
+      checked claims; --format result prints result.json.
 
-  prr context --path <p> [--start <n>] [--end <n>] [--dir <run>]
+  prr context --path <p> [--start <n>] [--end <n>] [--rev source|base]
+              [--dir <run>]
       Read a window of a file at the source revision. Defaults to 120 lines
-      from --start; an explicit --end widens it up to 500.
+      from --start; an explicit --end widens it up to 500. Long lines are
+      shortened and one read stops at about 40,000 characters. --rev base reads
+      the file as it was before the change; its line numbers cannot anchor a
+      finding.
 
   prr grep <pattern> [--path <pathspec>] [--regex] [--files-only] [--max <n>]
-           [--dir <run>]
+           [--rev source|base] [--dir <run>]
       Search the source revision for a symbol or literal. Use this instead of
       shell grep: the repository may have no checkout, only the fetched commits.
+      --regex takes a POSIX extended pattern (a|b, not a\\|b). --rev base
+      searches the revision before the change. An invalid pattern is an error,
+      never "no match"; --files-only lists every matching file up to --max.
+
+  prr diff --path <p> [--dir <run>]
+      Print the line-numbered diff of any changed file in the run, including
+      one reviewed in another batch or not reviewed at all.
 
   prr rules check <path> [--repo <path>] [--rule <path>] [--rev <ref>]
       Show which review rules apply to a path, and from which layer. Reads the
       working tree by default; --rev reads the project rule file at a revision.
 
   prr post [--min-severity critical|high|medium|low] [--summary <path.md>]
-           [--include-pre-existing] [--dry-run] [--dir <run>]
+           [--include-pre-existing] [--allow-stale] [--dry-run] [--dir <run>]
       Publish verified findings as inline threads. Requires explicit user
       approval. Idempotent: a finding already posted, by this run or an earlier
       one, is never posted again. Pre-existing findings are withheld by default.
+      Stops when the pull request has a newer iteration than the one reviewed
+      (--allow-stale overrides) or is no longer active. Exits non-zero when any
+      thread fails to post; the summary is then held back until a retry.
 
   prr post --retract <id>[,<id>...] [--dry-run] [--dir <run>]
       Append a correction to each posted finding's thread and close it. The
@@ -3579,60 +5395,36 @@ Usage:
       counts do not stand after a retraction or a later review round.
 
   prr post --resolve <thread-id>[,<id>...] [--resolution fixed|withdrawn]
-           [--message <path.md>] [--dry-run] [--dir <run>]
+           [--message <path.md>] [--confirm-fixed] [--dry-run] [--dir <run>]
       Reply to and resolve threads posted by earlier prr runs (listed in
-      prior-findings.json). Never touches a human reviewer's thread.
+      prior-findings.json). Never touches a human reviewer's thread. Keeps a
+      thread open while this run reports the same defect, and refuses "fixed"
+      while its quoted evidence is still present unless --confirm-fixed.
 
-  prr exec --record [--timeout <seconds>] [--dir <run>] -- <command> [args...]
+  prr exec --record [--timeout <seconds>] [--at checkout|source] [--dir <run>]
+           -- <command> [args...]
       Run one explicit command without a shell and append its redacted, capped
-      result to validations.jsonl. Returns the command's exit code.
+      result to validations.jsonl. Returns the command's exit code. Credential
+      variables are removed from its environment, a timeout stops the whole
+      process tree, and the record says whether it ran on the reviewed
+      revision. --at source runs it in a temporary detached worktree at the
+      source revision (dependencies are not installed there).
 
   prr status [--dir <run>]
       Print the current state of the run.
+
+  prr eval setup <case-dir> <target-dir>
+      Create a git repository from a seeded-defect case (base on main, the
+      change on feature) to review with prepare --branch main.
+
+  prr eval score --truth <case.json|truth.json> [--dir <run>] [--tolerance <n>]
+                 [--format text|json]
+  prr eval score --manifest <cases.json> [--tolerance <n>] [--format text|json]
+      Compare a finalized run's findings with known defects: precision, recall,
+      F1, and where each missed defect went (refuted by the challenge, held as
+      an Open Question, suppressed, ...). A manifest lists {"truth", "dir"}
+      pairs and adds a micro-averaged total. Deterministic; calls no model.
 `;
-async function context(flags) {
-  const store = await RunStore.open(str(flags.dir));
-  const meta = await store.meta();
-  const path = str(flags.path);
-  if (!path) throw new Error("`prr context` requires --path.");
-  const content = await showFile(meta.repoRoot, meta.sourceSHA, path);
-  if (!content) throw new Error(`${path} does not exist at ${meta.sourceSHA.slice(0, 10)}.`);
-  const lines = content.split("\n");
-  const start = Math.max(1, num(flags.start) ?? 1);
-  const requestedEnd = num(flags.end) ?? start + DEFAULT_CONTEXT_LINES - 1;
-  const end = Math.min(lines.length, requestedEnd, start + MAX_CONTEXT_LINES - 1);
-  const slice = lines.slice(start - 1, end).map((line, i) => `${String(start + i).padStart(5, " ")} ${line}`);
-  const suffix = end < lines.length ? `
-... ${lines.length - end} more line(s)` : "";
-  return `${path} @ ${meta.sourceSHA.slice(0, 10)} lines ${start}-${end} of ${lines.length}
-${slice.join("\n")}${suffix}`;
-}
-async function grep(positional, flags) {
-  const store = await RunStore.open(str(flags.dir));
-  const meta = await store.meta();
-  const pattern = positional[0] ?? str(flags.pattern);
-  if (!pattern) throw new Error("`prr grep` requires a pattern.");
-  const pathspec = str(flags.path);
-  const max = num(flags.max) ?? 100;
-  const { matches, truncated } = await grepAtRev(meta.repoRoot, meta.sourceSHA, pattern, {
-    regex: flags.regex === true,
-    ...pathspec ? { pathspec: [pathspec] } : {},
-    max
-  });
-  if (matches.length === 0) {
-    return `no match for ${JSON.stringify(pattern)} at ${meta.sourceSHA.slice(0, 10)}`;
-  }
-  if (flags["files-only"] === true) {
-    const files = [...new Set(matches.map((m) => m.path))];
-    return `${files.length} file(s) match ${JSON.stringify(pattern)}
-${files.join("\n")}`;
-  }
-  const lines = matches.map((m) => `${m.path}:${m.line}: ${m.text.slice(0, 200)}`);
-  const header = `${matches.length} match(es) for ${JSON.stringify(pattern)} at ${meta.sourceSHA.slice(0, 10)}`;
-  return truncated ? `${header} (capped at ${max}; narrow with --path or --files-only)
-${lines.join("\n")}` : `${header}
-${lines.join("\n")}`;
-}
 async function rulesCheck(positional, flags) {
   if (positional[0] !== "check" || !positional[1]) {
     throw new Error("Usage: prr rules check <path>");
@@ -3675,7 +5467,7 @@ async function status(flags) {
   const findings = await store.readFindings();
   const reviewable = files.filter((f) => f.decision === "review");
   const reviewablePaths = new Set(reviewable.map((f) => f.path));
-  const done = new Set(verdicts.map((v) => v.path));
+  const done = currentVerdicts(files, verdicts);
   const covered = [...reviewablePaths].filter((path) => done.has(path)).length;
   const pending = batches.filter((b) => !b.files.every((f) => done.has(f)));
   const lines = [
@@ -3683,6 +5475,12 @@ async function status(flags) {
     `source ${meta.sourceSHA.slice(0, 10)} \xB7 run ${meta.runDir}`,
     `coverage ${covered}/${reviewable.length} \xB7 findings ${findings.length}`
   ];
+  if (claimsCheckRequired(meta)) {
+    const ledger = await store.readClaims();
+    lines.push(
+      ledger.claims.length > 0 ? `description claims: ${ledger.claims.length} checked` : ledger.none ? "description claims: none checkable" : "description claims: not checked yet (required before finalize)"
+    );
+  }
   if (pending.length > 0) {
     lines.push(`pending batches: ${pending.map((b) => `b${String(b.id).padStart(2, "0")}`).join(", ")}`);
     lines.push(`next: read ${meta.runDir}/${pending[0].payload}`);
@@ -3711,7 +5509,8 @@ async function main() {
           maxTokens: num(flags["max-tokens"]),
           rule: str(flags.rule),
           reset: flags.reset === true,
-          ...str(flags.depth) ? { depth: str(flags.depth) } : {}
+          ...str(flags.depth) ? { depth: str(flags.depth) } : {},
+          ...str(flags["intent-file"]) ? { intentFile: str(flags["intent-file"]) } : {}
         })
       );
       return 0;
@@ -3754,12 +5553,45 @@ async function main() {
       console.log(result.output);
       return result.ok ? 0 : 1;
     }
-    case "context":
-      console.log(await context(flags));
+    case "context": {
+      const path = str(flags.path);
+      if (!path) throw new Error("`prr context` requires --path.");
+      const start = num(flags.start);
+      const end = num(flags.end);
+      console.log(
+        await readContext({
+          path,
+          ...start !== void 0 ? { start } : {},
+          ...end !== void 0 ? { end } : {},
+          side: parseSide(str(flags.rev)),
+          dir: str(flags.dir)
+        })
+      );
       return 0;
-    case "grep":
-      console.log(await grep(positional, flags));
+    }
+    case "grep": {
+      const pattern = positional[0] ?? str(flags.pattern);
+      if (!pattern) throw new Error("`prr grep` requires a pattern.");
+      const max = num(flags.max);
+      console.log(
+        await searchRevision({
+          pattern,
+          path: str(flags.path),
+          regex: flags.regex === true,
+          filesOnly: flags["files-only"] === true,
+          ...max !== void 0 ? { max } : {},
+          side: parseSide(str(flags.rev)),
+          dir: str(flags.dir)
+        })
+      );
       return 0;
+    }
+    case "diff": {
+      const path = str(flags.path) ?? positional[0];
+      if (!path) throw new Error("`prr diff` requires --path.");
+      console.log(await changedFileDiff({ path, dir: str(flags.dir) }));
+      return 0;
+    }
     case "rules":
       console.log(await rulesCheck(positional, flags));
       return 0;
@@ -3770,7 +5602,8 @@ async function main() {
       const result = await recordExec({
         command: positional,
         dir: str(flags.dir),
-        timeoutSeconds: num(flags.timeout)
+        timeoutSeconds: num(flags.timeout),
+        ...str(flags.at) ? { at: str(flags.at) } : {}
       });
       console.log(result.output);
       return result.exitCode;
@@ -3780,31 +5613,58 @@ async function main() {
       const retractFlag = flags.retract;
       const retract = typeof retractFlag === "string" ? retractFlag.split(",").map((id) => id.trim()).filter(Boolean) : void 0;
       const resolveFlag = flags.resolve;
-      const resolve = typeof resolveFlag === "string" ? resolveFlag.split(",").map((id) => {
+      const resolve4 = typeof resolveFlag === "string" ? resolveFlag.split(",").map((id) => {
         const n = Number.parseInt(id.trim(), 10);
         if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid --resolve thread id "${id}".`);
         return n;
       }) : void 0;
       const resolution = str(flags.resolution);
-      console.log(
-        await post({
-          dir: str(flags.dir),
-          minSeverity: severity,
-          dryRun: flags["dry-run"] === true,
-          summaryFile: str(flags.summary),
-          ...retract && retract.length > 0 ? { retract } : {},
-          updateSummary: flags["update-summary"] === true,
-          includePreExisting: flags["include-pre-existing"] === true,
-          ...resolve && resolve.length > 0 ? { resolve } : {},
-          ...resolution ? { resolution } : {},
-          ...str(flags.message) ? { messageFile: str(flags.message) } : {}
-        })
-      );
-      return 0;
+      const outcome = await postWithStatus({
+        dir: str(flags.dir),
+        minSeverity: severity,
+        dryRun: flags["dry-run"] === true,
+        summaryFile: str(flags.summary),
+        ...retract && retract.length > 0 ? { retract } : {},
+        updateSummary: flags["update-summary"] === true,
+        includePreExisting: flags["include-pre-existing"] === true,
+        ...resolve4 && resolve4.length > 0 ? { resolve: resolve4 } : {},
+        ...resolution ? { resolution } : {},
+        ...str(flags.message) ? { messageFile: str(flags.message) } : {},
+        allowStale: flags["allow-stale"] === true,
+        confirmFixed: flags["confirm-fixed"] === true
+      });
+      console.log(outcome.output);
+      return outcome.failures > 0 ? 1 : 0;
     }
     case "status":
       console.log(await status(flags));
       return 0;
+    case "eval": {
+      const [sub, ...args] = positional;
+      if (sub === "setup") {
+        if (args.length !== 2) throw new Error("Usage: prr eval setup <case-dir> <target-dir>");
+        console.log(await evalSetup(args[0], args[1]));
+        return 0;
+      }
+      if (sub === "score") {
+        const format = str(flags.format);
+        if (format !== void 0 && format !== "text" && format !== "json") {
+          throw new Error("--format must be text or json.");
+        }
+        const tolerance = num(flags.tolerance);
+        console.log(
+          await evalScore({
+            truth: str(flags.truth),
+            dir: str(flags.dir),
+            manifest: str(flags.manifest),
+            ...tolerance !== void 0 ? { tolerance } : {},
+            ...format ? { format } : {}
+          })
+        );
+        return 0;
+      }
+      throw new Error("Usage: prr eval setup <case-dir> <target-dir> | prr eval score --truth <file>");
+    }
     case "--version":
     case "version":
       console.log(TOOL_VERSION);

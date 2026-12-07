@@ -1,10 +1,13 @@
 import { prepare } from "./commands/prepare.ts";
 import { note, noteBatch } from "./commands/note.ts";
 import { finalize } from "./commands/finalize.ts";
-import { post } from "./commands/post.ts";
+import { postWithStatus } from "./commands/post.ts";
 import { recordExec } from "./commands/recordExec.ts";
-import { RunStore } from "./core/store.ts";
-import { showFile, grepAtRev, repoRoot } from "./core/git.ts";
+import { evalScore, evalSetup } from "./commands/eval.ts";
+import { currentVerdicts, RunStore } from "./core/store.ts";
+import { claimsCheckRequired } from "./core/claims.ts";
+import { repoRoot } from "./core/git.ts";
+import { changedFileDiff, parseSide, readContext, searchRevision } from "./commands/inspect.ts";
 import { loadRules, rulesForPath, isExcludedByRules, minSeverityForPath, riskPathsFor } from "./core/rules.ts";
 import { TOOL_VERSION } from "./version.ts";
 import type { ReviewDepth, VerdictValue } from "./types.ts";
@@ -13,12 +16,6 @@ interface ParsedArgs {
   positional: string[];
   flags: Record<string, string | boolean>;
 }
-
-/** Lines returned by `prr context` when no explicit range is given. */
-const DEFAULT_CONTEXT_LINES = 120;
-
-/** Hard ceiling for a single context read, however wide the request. */
-const MAX_CONTEXT_LINES = 500;
 
 function parseArgs(argv: string[]): ParsedArgs {
   const positional: string[] = [];
@@ -80,6 +77,7 @@ Usage:
   prr prepare <pr-url|pr-id> [--repo <path>] [--iteration <n>] [--since <n>]
                              [--depth quick|standard|deep] [--max-files <n>]
                              [--max-tokens <n>] [--rule <path>] [--reset]
+                             [--intent-file <requirements.md>]
   prr prepare --branch <base-ref> [...]
   prr prepare --working-tree [...]
       Pin the revisions, triage every changed file, build risk-ordered batches
@@ -90,12 +88,15 @@ Usage:
       messages), guidance.md (AGENTS.md / CLAUDE.md / REVIEW.md from the base
       revision), prior-findings.json (threads posted by earlier prr runs) and a
       suggested risk tier. Rules and guidance are always read from the base
-      revision, never from the change under review.
+      revision, never from the change under review. --intent-file adds a local
+      file of requirements or acceptance criteria to intent.md.
 
   prr note --file <path.json> [--dir <run>]
       Record file verdicts, candidate findings, independent challenges
       ({"challenges": [...]}), duplicates ({"duplicates": [...]}), severity
-      corrections ({"reclassify": [...]}) and retractions from a JSON file.
+      corrections ({"reclassify": [...]}), retractions, and description claims
+      checked against the code ({"claims": [...]} or {"noClaims": "reason"})
+      from a JSON file.
 
   prr note --batch <n> --all-clean [--except <path>=findings|cross-batch,...]
            [--dir <run>]
@@ -105,27 +106,42 @@ Usage:
   prr finalize [--render] [--format md|sarif|json|result] [--dir <run>]
       Verify every finding's evidence against the source revision, resolve its
       line, apply path thresholds and caps, require independent challenges for
-      blocking findings, check coverage, and write result.json. --render prints
-      the findings; --format result prints result.json.
+      blocking findings and a check of the description's claims, check
+      coverage, and write result.json. --render prints the findings and the
+      checked claims; --format result prints result.json.
 
-  prr context --path <p> [--start <n>] [--end <n>] [--dir <run>]
+  prr context --path <p> [--start <n>] [--end <n>] [--rev source|base]
+              [--dir <run>]
       Read a window of a file at the source revision. Defaults to 120 lines
-      from --start; an explicit --end widens it up to 500.
+      from --start; an explicit --end widens it up to 500. Long lines are
+      shortened and one read stops at about 40,000 characters. --rev base reads
+      the file as it was before the change; its line numbers cannot anchor a
+      finding.
 
   prr grep <pattern> [--path <pathspec>] [--regex] [--files-only] [--max <n>]
-           [--dir <run>]
+           [--rev source|base] [--dir <run>]
       Search the source revision for a symbol or literal. Use this instead of
       shell grep: the repository may have no checkout, only the fetched commits.
+      --regex takes a POSIX extended pattern (a|b, not a\\|b). --rev base
+      searches the revision before the change. An invalid pattern is an error,
+      never "no match"; --files-only lists every matching file up to --max.
+
+  prr diff --path <p> [--dir <run>]
+      Print the line-numbered diff of any changed file in the run, including
+      one reviewed in another batch or not reviewed at all.
 
   prr rules check <path> [--repo <path>] [--rule <path>] [--rev <ref>]
       Show which review rules apply to a path, and from which layer. Reads the
       working tree by default; --rev reads the project rule file at a revision.
 
   prr post [--min-severity critical|high|medium|low] [--summary <path.md>]
-           [--include-pre-existing] [--dry-run] [--dir <run>]
+           [--include-pre-existing] [--allow-stale] [--dry-run] [--dir <run>]
       Publish verified findings as inline threads. Requires explicit user
       approval. Idempotent: a finding already posted, by this run or an earlier
       one, is never posted again. Pre-existing findings are withheld by default.
+      Stops when the pull request has a newer iteration than the one reviewed
+      (--allow-stale overrides) or is no longer active. Exits non-zero when any
+      thread fails to post; the summary is then held back until a retry.
 
   prr post --retract <id>[,<id>...] [--dry-run] [--dir <run>]
       Append a correction to each posted finding's thread and close it. The
@@ -136,79 +152,36 @@ Usage:
       counts do not stand after a retraction or a later review round.
 
   prr post --resolve <thread-id>[,<id>...] [--resolution fixed|withdrawn]
-           [--message <path.md>] [--dry-run] [--dir <run>]
+           [--message <path.md>] [--confirm-fixed] [--dry-run] [--dir <run>]
       Reply to and resolve threads posted by earlier prr runs (listed in
-      prior-findings.json). Never touches a human reviewer's thread.
+      prior-findings.json). Never touches a human reviewer's thread. Keeps a
+      thread open while this run reports the same defect, and refuses "fixed"
+      while its quoted evidence is still present unless --confirm-fixed.
 
-  prr exec --record [--timeout <seconds>] [--dir <run>] -- <command> [args...]
+  prr exec --record [--timeout <seconds>] [--at checkout|source] [--dir <run>]
+           -- <command> [args...]
       Run one explicit command without a shell and append its redacted, capped
-      result to validations.jsonl. Returns the command's exit code.
+      result to validations.jsonl. Returns the command's exit code. Credential
+      variables are removed from its environment, a timeout stops the whole
+      process tree, and the record says whether it ran on the reviewed
+      revision. --at source runs it in a temporary detached worktree at the
+      source revision (dependencies are not installed there).
 
   prr status [--dir <run>]
       Print the current state of the run.
+
+  prr eval setup <case-dir> <target-dir>
+      Create a git repository from a seeded-defect case (base on main, the
+      change on feature) to review with prepare --branch main.
+
+  prr eval score --truth <case.json|truth.json> [--dir <run>] [--tolerance <n>]
+                 [--format text|json]
+  prr eval score --manifest <cases.json> [--tolerance <n>] [--format text|json]
+      Compare a finalized run's findings with known defects: precision, recall,
+      F1, and where each missed defect went (refuted by the challenge, held as
+      an Open Question, suppressed, ...). A manifest lists {"truth", "dir"}
+      pairs and adds a micro-averaged total. Deterministic; calls no model.
 `;
-
-async function context(flags: Record<string, string | boolean>): Promise<string> {
-  const store = await RunStore.open(str(flags.dir));
-  const meta = await store.meta();
-  const path = str(flags.path);
-  if (!path) throw new Error("`prr context` requires --path.");
-  const content = await showFile(meta.repoRoot, meta.sourceSHA, path);
-  if (!content) throw new Error(`${path} does not exist at ${meta.sourceSHA.slice(0, 10)}.`);
-
-  const lines = content.split("\n");
-  const start = Math.max(1, num(flags.start) ?? 1);
-  // A default window that answers "what does this function do" without pulling a
-  // whole file into the conversation. An explicit --end may widen it up to the
-  // hard cap, so one read cannot flood the context either way.
-  const requestedEnd = num(flags.end) ?? start + DEFAULT_CONTEXT_LINES - 1;
-  const end = Math.min(lines.length, requestedEnd, start + MAX_CONTEXT_LINES - 1);
-  const slice = lines
-    .slice(start - 1, end)
-    .map((line, i) => `${String(start + i).padStart(5, " ")} ${line}`);
-  const suffix = end < lines.length ? `\n... ${lines.length - end} more line(s)` : "";
-  return `${path} @ ${meta.sourceSHA.slice(0, 10)} lines ${start}-${end} of ${lines.length}\n${slice.join("\n")}${suffix}`;
-}
-
-/**
- * Searches the reviewed revision for a symbol or literal.
- *
- * The repository often holds only the two fetched commits with no checkout, so
- * an ordinary grep over the working tree finds nothing. This searches the tree
- * the review is actually about.
- */
-async function grep(
-  positional: string[],
-  flags: Record<string, string | boolean>,
-): Promise<string> {
-  const store = await RunStore.open(str(flags.dir));
-  const meta = await store.meta();
-  const pattern = positional[0] ?? str(flags.pattern);
-  if (!pattern) throw new Error("`prr grep` requires a pattern.");
-
-  const pathspec = str(flags.path);
-  const max = num(flags.max) ?? 100;
-  const { matches, truncated } = await grepAtRev(meta.repoRoot, meta.sourceSHA, pattern, {
-    regex: flags.regex === true,
-    ...(pathspec ? { pathspec: [pathspec] } : {}),
-    max,
-  });
-
-  if (matches.length === 0) {
-    return `no match for ${JSON.stringify(pattern)} at ${meta.sourceSHA.slice(0, 10)}`;
-  }
-
-  if (flags["files-only"] === true) {
-    const files = [...new Set(matches.map((m) => m.path))];
-    return `${files.length} file(s) match ${JSON.stringify(pattern)}\n${files.join("\n")}`;
-  }
-
-  const lines = matches.map((m) => `${m.path}:${m.line}: ${m.text.slice(0, 200)}`);
-  const header = `${matches.length} match(es) for ${JSON.stringify(pattern)} at ${meta.sourceSHA.slice(0, 10)}`;
-  return truncated
-    ? `${header} (capped at ${max}; narrow with --path or --files-only)\n${lines.join("\n")}`
-    : `${header}\n${lines.join("\n")}`;
-}
 
 /** Shows which rules apply to a path, so a project can verify its own configuration. */
 async function rulesCheck(
@@ -261,7 +234,7 @@ async function status(flags: Record<string, string | boolean>): Promise<string> 
 
   const reviewable = files.filter((f) => f.decision === "review");
   const reviewablePaths = new Set(reviewable.map((f) => f.path));
-  const done = new Set(verdicts.map((v) => v.path));
+  const done = currentVerdicts(files, verdicts);
   const covered = [...reviewablePaths].filter((path) => done.has(path)).length;
   const pending = batches.filter((b) => !b.files.every((f) => done.has(f)));
 
@@ -270,6 +243,16 @@ async function status(flags: Record<string, string | boolean>): Promise<string> 
     `source ${meta.sourceSHA.slice(0, 10)} · run ${meta.runDir}`,
     `coverage ${covered}/${reviewable.length} · findings ${findings.length}`,
   ];
+  if (claimsCheckRequired(meta)) {
+    const ledger = await store.readClaims();
+    lines.push(
+      ledger.claims.length > 0
+        ? `description claims: ${ledger.claims.length} checked`
+        : ledger.none
+          ? "description claims: none checkable"
+          : "description claims: not checked yet (required before finalize)",
+    );
+  }
   if (pending.length > 0) {
     lines.push(`pending batches: ${pending.map((b) => `b${String(b.id).padStart(2, "0")}`).join(", ")}`);
     lines.push(`next: read ${meta.runDir}/${pending[0].payload}`);
@@ -301,6 +284,7 @@ async function main(): Promise<number> {
           rule: str(flags.rule),
           reset: flags.reset === true,
           ...(str(flags.depth) ? { depth: str(flags.depth) as ReviewDepth } : {}),
+          ...(str(flags["intent-file"]) ? { intentFile: str(flags["intent-file"]) } : {}),
         }),
       );
       return 0;
@@ -343,12 +327,45 @@ async function main(): Promise<number> {
       console.log(result.output);
       return result.ok ? 0 : 1;
     }
-    case "context":
-      console.log(await context(flags));
+    case "context": {
+      const path = str(flags.path);
+      if (!path) throw new Error("`prr context` requires --path.");
+      const start = num(flags.start);
+      const end = num(flags.end);
+      console.log(
+        await readContext({
+          path,
+          ...(start !== undefined ? { start } : {}),
+          ...(end !== undefined ? { end } : {}),
+          side: parseSide(str(flags.rev)),
+          dir: str(flags.dir),
+        }),
+      );
       return 0;
-    case "grep":
-      console.log(await grep(positional, flags));
+    }
+    case "grep": {
+      const pattern = positional[0] ?? str(flags.pattern);
+      if (!pattern) throw new Error("`prr grep` requires a pattern.");
+      const max = num(flags.max);
+      console.log(
+        await searchRevision({
+          pattern,
+          path: str(flags.path),
+          regex: flags.regex === true,
+          filesOnly: flags["files-only"] === true,
+          ...(max !== undefined ? { max } : {}),
+          side: parseSide(str(flags.rev)),
+          dir: str(flags.dir),
+        }),
+      );
       return 0;
+    }
+    case "diff": {
+      const path = str(flags.path) ?? positional[0];
+      if (!path) throw new Error("`prr diff` requires --path.");
+      console.log(await changedFileDiff({ path, dir: str(flags.dir) }));
+      return 0;
+    }
     case "rules":
       console.log(await rulesCheck(positional, flags));
       return 0;
@@ -360,6 +377,7 @@ async function main(): Promise<number> {
         command: positional,
         dir: str(flags.dir),
         timeoutSeconds: num(flags.timeout),
+        ...(str(flags.at) ? { at: str(flags.at) as "checkout" | "source" } : {}),
       });
       console.log(result.output);
       return result.exitCode;
@@ -386,8 +404,7 @@ async function main(): Promise<number> {
             })
           : undefined;
       const resolution = str(flags.resolution) as "fixed" | "withdrawn" | undefined;
-      console.log(
-        await post({
+      const outcome = await postWithStatus({
           dir: str(flags.dir),
           minSeverity: severity,
           dryRun: flags["dry-run"] === true,
@@ -398,13 +415,41 @@ async function main(): Promise<number> {
           ...(resolve && resolve.length > 0 ? { resolve } : {}),
           ...(resolution ? { resolution } : {}),
           ...(str(flags.message) ? { messageFile: str(flags.message) } : {}),
-        }),
-      );
-      return 0;
+          allowStale: flags["allow-stale"] === true,
+          confirmFixed: flags["confirm-fixed"] === true,
+        });
+      console.log(outcome.output);
+      return outcome.failures > 0 ? 1 : 0;
     }
     case "status":
       console.log(await status(flags));
       return 0;
+    case "eval": {
+      const [sub, ...args] = positional;
+      if (sub === "setup") {
+        if (args.length !== 2) throw new Error("Usage: prr eval setup <case-dir> <target-dir>");
+        console.log(await evalSetup(args[0], args[1]));
+        return 0;
+      }
+      if (sub === "score") {
+        const format = str(flags.format);
+        if (format !== undefined && format !== "text" && format !== "json") {
+          throw new Error("--format must be text or json.");
+        }
+        const tolerance = num(flags.tolerance);
+        console.log(
+          await evalScore({
+            truth: str(flags.truth),
+            dir: str(flags.dir),
+            manifest: str(flags.manifest),
+            ...(tolerance !== undefined ? { tolerance } : {}),
+            ...(format ? { format } : {}),
+          }),
+        );
+        return 0;
+      }
+      throw new Error("Usage: prr eval setup <case-dir> <target-dir> | prr eval score --truth <file>");
+    }
     case "--version":
     case "version":
       console.log(TOOL_VERSION);

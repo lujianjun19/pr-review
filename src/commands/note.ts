@@ -1,14 +1,21 @@
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { RunStore } from "../core/store.ts";
+import { currentVerdicts, RunStore } from "../core/store.ts";
+import { showFile } from "../core/git.ts";
+import { locate } from "../core/locate.ts";
+import { protectedSubject } from "../core/protectedSubjects.ts";
+import { CLAIM_STATUSES, claimId, normalizeQuote } from "../core/claims.ts";
 import {
   assertsDependencyApi,
   VERIFICATION_METHODS,
 } from "../core/findingVerification.ts";
 import type {
   ChallengeOutcome,
+  ClaimStatus,
+  DescriptionClaim,
   FileVerdict,
   Finding,
+  FindingChallenge,
   FindingVerification,
   NoteInput,
   Severity,
@@ -153,8 +160,11 @@ export async function noteBatch(args: NoteBatchArgs): Promise<string> {
     }
   }
 
-  const existing = await store.readVerdicts();
-  const latest = new Map(existing.map((entry) => [entry.path, entry.verdict]));
+  const files = await store.readFiles();
+  const hashOf = new Map(files.map((f) => [f.path, f.diffHash]));
+  const latest = new Map(
+    [...currentVerdicts(files, await store.readVerdicts())].map(([path, v]) => [path, v.verdict]),
+  );
   const now = new Date().toISOString();
   const additions: FileVerdict[] = [];
   let unchanged = 0;
@@ -172,10 +182,12 @@ export async function noteBatch(args: NoteBatchArgs): Promise<string> {
       unchanged++;
       continue;
     }
+    const diffHash = hashOf.get(path);
     additions.push({
       path,
       batch: batch.id,
       verdict: requested,
+      ...(diffHash ? { diffHash } : {}),
       at: now,
     });
   }
@@ -226,11 +238,13 @@ export async function note(args: NoteArgs): Promise<string> {
     if (!VERDICTS.includes(entry.verdict)) {
       fail(`verdicts[${index}]: "verdict" must be one of ${VERDICTS.join(", ")}.`);
     }
+    const diffHash = files.find((f) => f.path === path)?.diffHash;
     verdicts.push({
       path,
       batch: input.batch ?? 0,
       verdict: entry.verdict,
       note: entry.note,
+      ...(diffHash ? { diffHash } : {}),
       at: now,
     });
   }
@@ -248,6 +262,7 @@ export async function note(args: NoteArgs): Promise<string> {
 
   const corrected = await applyCorrections(store, input);
   const challenged = await applyChallenges(store, input, await store.readFindings());
+  const claims = await applyClaims(store, input, await store.readFindings());
 
   const retractIds = input.retract ?? [];
   let retracted = 0;
@@ -281,34 +296,90 @@ export async function note(args: NoteArgs): Promise<string> {
       (corrected.reclassified > 0 ? `, ${corrected.reclassified} reclassified` : "") +
       (challenged.total > 0
         ? `, ${challenged.total} challenge(s): ${challenged.confirmed} confirmed, ` +
-          `${challenged.refuted} refuted (retracted), ${challenged.uncertain} uncertain`
-        : ""),
+          `${challenged.refuted} refuted (retracted), ${challenged.uncertain} uncertain` +
+          (challenged.held > 0
+            ? ` (${challenged.held} refutation(s) of a protected subject held as uncertain)`
+            : "")
+        : "") +
+      (claims.recorded > 0 ? `, ${claims.recorded} description claim(s)` : "") +
+      (claims.none ? ", no checkable description claims" : ""),
   ];
   if (fresh.length > 0) {
     lines.push(`  severities: ${[...bySeverity].map(([s, n]) => `${s} x${n}`).join(", ")}`);
   }
-  const done = new Set((await store.readVerdicts()).map((v) => v.path));
+  const done = currentVerdicts(files, await store.readVerdicts());
   const covered = [...reviewable].filter((path) => done.has(path)).length;
   lines.push(`coverage: ${covered}/${reviewable.size} reviewable files have a verdict`);
   return lines.join("\n");
 }
 
 /**
+ * Checks that a challenge's quoted evidence exists.
+ *
+ * A refutation retracts a finding nobody else will see again, so it has to
+ * point at the code that contradicts the claim, the same burden a finding
+ * carries. Quoting the finding's own evidence back proves nothing.
+ */
+async function verifyChallengeEvidence(
+  store: RunStore,
+  finding: Finding,
+  entry: { evidence?: string; path?: string },
+  where: string,
+): Promise<{ path: string; text: string }> {
+  const text = typeof entry.evidence === "string" ? entry.evidence : "";
+  if (!text.trim()) {
+    fail(
+      `${where}: a refutation must quote the code that contradicts the claim in "evidence" ` +
+        `(with "path" when it is not in ${finding.path}). If no line contradicts it, answer "uncertain".`,
+    );
+  }
+  if (normalizeQuote(text) === normalizeQuote(finding.evidence)) {
+    fail(
+      `${where}: "evidence" repeats the finding's own quote. Quote the code that contradicts the ` +
+        `claim: the guard, caller, type or comment you relied on.`,
+    );
+  }
+  const path = (typeof entry.path === "string" && entry.path.trim() ? entry.path : finding.path)
+    .trim()
+    .replace(/^\//, "");
+  const meta = await store.meta();
+  const content =
+    path === "intent.md"
+      ? await readFile(store.path("intent.md"), "utf8").catch(() => "")
+      : await showFile(meta.repoRoot, meta.sourceSHA, path);
+  if (!content || locate(content, text) === undefined) {
+    fail(
+      `${where}: the quoted evidence is not in ${path} at ${meta.sourceSHA.slice(0, 10)}. ` +
+        `Quote the contradicting code exactly, or answer "uncertain".`,
+    );
+  }
+  return { path, text };
+}
+
+/**
  * Records independent challenge results.
  *
- * A refuted finding is retracted on the spot: the challenger is the review's own
- * second opinion, and a claim that did not survive it must not reach the
- * author. An uncertain one stays recorded; finalize routes it to Open
- * Questions. A retracted or duplicate finding is terminal and cannot be
- * re-challenged back into play.
+ * A refuted finding is retracted on the spot, but only on evidence: the
+ * refutation must quote code that contradicts the claim, and a refutation of a
+ * protected subject (concurrency, memory safety, compatibility, ...) is held as
+ * uncertain instead, because removing a correct finding is the more expensive
+ * mistake and the challenger's confidence is least reliable there. An uncertain
+ * one stays recorded; finalize routes it to Open Questions. A retracted or
+ * duplicate finding is terminal and cannot be re-challenged back into play.
  */
 async function applyChallenges(
   store: RunStore,
   input: NoteInput,
   all: Finding[],
-): Promise<{ total: number; confirmed: number; refuted: number; uncertain: number }> {
+): Promise<{
+  total: number;
+  confirmed: number;
+  refuted: number;
+  uncertain: number;
+  held: number;
+}> {
   const entries = input.challenges ?? [];
-  const tally = { total: 0, confirmed: 0, refuted: 0, uncertain: 0 };
+  const tally = { total: 0, confirmed: 0, refuted: 0, uncertain: 0, held: 0 };
   if (entries.length === 0) return tally;
 
   const byId = new Map(all.map((f) => [f.id, f]));
@@ -325,13 +396,34 @@ async function applyChallenges(
     if (finding.status === "retracted" || finding.status === "duplicate") {
       fail(`${where}: finding ${finding.id} is ${finding.status}, which is terminal.`);
     }
-    const challenge = { outcome: entry.outcome, detail, by: entry.by?.trim() || "unspecified", at: now };
-    byId.set(
-      finding.id,
-      entry.outcome === "refuted"
-        ? { ...finding, challenge, status: "retracted", retractReason: detail }
-        : { ...finding, challenge },
-    );
+    const evidence =
+      entry.outcome === "refuted" || (typeof entry.evidence === "string" && entry.evidence.trim())
+        ? await verifyChallengeEvidence(store, finding, entry, where)
+        : undefined;
+    const challenge: FindingChallenge = {
+      outcome: entry.outcome,
+      detail,
+      by: entry.by?.trim() || "unspecified",
+      at: now,
+      ...(evidence ? { evidence } : {}),
+    };
+
+    if (entry.outcome === "refuted") {
+      const subject = protectedSubject(finding);
+      if (subject) {
+        byId.set(finding.id, {
+          ...finding,
+          challenge: { ...challenge, outcome: "uncertain", heldFrom: "refuted", protectedSubject: subject },
+        });
+        tally.total++;
+        tally.uncertain++;
+        tally.held++;
+        continue;
+      }
+      byId.set(finding.id, { ...finding, challenge, status: "retracted", retractReason: detail });
+    } else {
+      byId.set(finding.id, { ...finding, challenge });
+    }
     tally.total++;
     tally[entry.outcome]++;
   }
@@ -368,8 +460,24 @@ async function applyCorrections(
   for (const [index, entry] of duplicates.entries()) {
     const where = `duplicates[${index}]`;
     const finding = editable(entry?.id, where);
-    if (!Number.isInteger(entry.thread) || entry.thread <= 0) {
-      fail(`${where}: "thread" must be the id of the existing thread that covers it.`);
+    if (entry.of !== undefined) {
+      // Two findings of this run describing one defect: keep the other one.
+      if (entry.thread !== undefined) fail(`${where}: give "thread" or "of", not both.`);
+      if (typeof entry.of !== "string" || entry.of === finding.id) {
+        fail(`${where}: "of" must be the id of another finding of this run that is kept.`);
+      }
+      editable(entry.of, `${where}.of`);
+      if (duplicates.some((other) => other?.id === entry.of)) {
+        fail(`${where}: finding ${entry.of} is itself marked duplicate in this file; keep one of the two.`);
+      }
+      byId.set(finding.id, { ...finding, status: "duplicate", dupOfFinding: entry.of });
+      continue;
+    }
+    if (!Number.isInteger(entry.thread) || (entry.thread ?? 0) <= 0) {
+      fail(
+        `${where}: "thread" must be the id of the existing thread that covers it, or "of" the id ` +
+          "of the finding of this run that is kept.",
+      );
     }
     byId.set(finding.id, { ...finding, status: "duplicate", dupOfThread: entry.thread });
   }
@@ -383,4 +491,109 @@ async function applyCorrections(
   }
   await store.replaceFindings(all.map((f) => byId.get(f.id)!));
   return { duplicates: duplicates.length, reclassified: reclassify.length };
+}
+
+/**
+ * Records description claims checked against the code.
+ *
+ * Each claim is anchored twice: its quote must be the author's own words in
+ * intent.md, and any code it cites must exist at the source revision. A claim
+ * that holds must show the code that keeps it; one that holds only in part, or
+ * not at all, must lead somewhere the author will see it, a recorded finding or
+ * an open question. Re-recording a claim with the same wording replaces it.
+ */
+async function applyClaims(
+  store: RunStore,
+  input: NoteInput,
+  findings: Finding[],
+): Promise<{ recorded: number; none: boolean }> {
+  const entries = input.claims ?? [];
+  if (input.noClaims !== undefined && (typeof input.noClaims !== "string" || !input.noClaims.trim())) {
+    fail('"noClaims" must say why the description makes no concrete, checkable claim.');
+  }
+  const noneReason = typeof input.noClaims === "string" ? input.noClaims.trim() : undefined;
+  if (entries.length === 0 && noneReason === undefined) return { recorded: 0, none: false };
+
+  const intent = await readFile(store.path("intent.md"), "utf8").catch(() => "");
+  if (!intent) fail("claims: this run has no intent.md, so there is no description to check.");
+
+  const meta = await store.meta();
+  const byFinding = new Map(findings.map((f) => [f.id, f]));
+  const ledger = await store.readClaims();
+  const byId = new Map(ledger.claims.map((claim) => [claim.id, claim]));
+  const now = new Date().toISOString();
+
+  for (const [index, entry] of entries.entries()) {
+    const where = `claims[${index}]`;
+    const quote = typeof entry?.quote === "string" ? entry.quote.trim() : "";
+    if (!quote) fail(`${where}: "quote" is required — the claim as the author wrote it.`);
+    if (locate(intent, quote) === undefined) {
+      fail(`${where}: "quote" is not in intent.md. Copy the claim exactly as the author wrote it.`);
+    }
+    const status = entry.status as ClaimStatus;
+    if (!CLAIM_STATUSES.includes(status)) {
+      fail(`${where}: "status" must be one of ${CLAIM_STATUSES.join(", ")}.`);
+    }
+    const detail = typeof entry.detail === "string" ? entry.detail.trim() : "";
+    if (!detail) fail(`${where}: "detail" is required — say what was checked.`);
+
+    let evidence: DescriptionClaim["evidence"];
+    const text = typeof entry.evidence === "string" ? entry.evidence : "";
+    if (text.trim()) {
+      const path = (typeof entry.path === "string" ? entry.path : "").trim().replace(/^\//, "");
+      if (!path) fail(`${where}: "path" is required with "evidence" — the file the code is in.`);
+      const content = await showFile(meta.repoRoot, meta.sourceSHA, path);
+      if (!content || locate(content, text) === undefined) {
+        fail(
+          `${where}: the quoted evidence is not in ${path} at ${meta.sourceSHA.slice(0, 10)}. ` +
+            "Quote the code exactly.",
+        );
+      }
+      evidence = { path, text };
+    } else if (status === "holds") {
+      fail(
+        `${where}: a claim that holds must quote the code that keeps it in "evidence", with "path". ` +
+          'If it cannot be checked from the code, record it as "unverifiable".',
+      );
+    }
+
+    const findingId = typeof entry.finding === "string" ? entry.finding.trim() : "";
+    const question = typeof entry.question === "string" ? entry.question.trim() : "";
+    if (findingId) {
+      const finding = byFinding.get(findingId);
+      if (!finding) fail(`${where}: "${findingId}" is not a recorded finding id.`);
+      if (finding.status === "retracted") {
+        fail(`${where}: finding ${findingId} is retracted and cannot support a claim.`);
+      }
+    }
+    if ((status === "partial" || status === "contradicted") && !findingId && !question) {
+      fail(
+        `${where}: a ${status} claim must lead to a recorded "finding" (its id) or an open ` +
+          `"question"; the author has to learn where the change falls short of the description.`,
+      );
+    }
+
+    const claim: DescriptionClaim = {
+      id: claimId(quote),
+      quote,
+      status,
+      detail,
+      ...(evidence ? { evidence } : {}),
+      ...(findingId ? { finding: findingId } : {}),
+      ...(question ? { question } : {}),
+      by: entry.by?.trim() || "unspecified",
+      at: now,
+    };
+    byId.set(claim.id, claim);
+  }
+
+  await store.writeClaims({
+    claims: [...byId.values()],
+    ...(noneReason !== undefined
+      ? { none: { reason: noneReason, at: now } }
+      : ledger.none
+        ? { none: ledger.none }
+        : {}),
+  });
+  return { recorded: entries.length, none: noneReason !== undefined };
 }

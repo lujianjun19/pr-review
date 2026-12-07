@@ -7,6 +7,7 @@ import { run } from "../util/proc.ts";
 import { RunStore } from "../core/store.ts";
 import { note } from "./note.ts";
 import { applySuppression, challengeRequired, finalize } from "./finalize.ts";
+import { protectedSubject } from "../core/protectedSubjects.ts";
 import type { ChangedFile, Finding, ReviewDepth, ReviewResult, RunMeta } from "../types.ts";
 
 const SOURCE = [
@@ -156,13 +157,22 @@ test("challenge: a refuted finding is retracted and an uncertain one goes to Ope
 
   await noteJson(dir, "c.json", {
     challenges: [
-      { id: high.id, outcome: "refuted", detail: "Callers never pass equal values; covered by a guard upstream." },
+      {
+        id: high.id,
+        outcome: "refuted",
+        detail: "Equal inputs are meant to cancel out; the sum path is never reached for them.",
+        evidence: "return a + b;",
+      },
       { id: medium.id, outcome: "uncertain", detail: "Depends on whether labels are user-facing." },
     ],
   });
   const after = await findings(dir);
   assert.equal(after.find((f) => f.id === high.id)?.status, "retracted");
-  assert.match(after.find((f) => f.id === high.id)?.retractReason ?? "", /guard upstream/);
+  assert.match(after.find((f) => f.id === high.id)?.retractReason ?? "", /cancel out/);
+  assert.deepEqual(after.find((f) => f.id === high.id)?.challenge?.evidence, {
+    path: "calc.ts",
+    text: "return a + b;",
+  });
 
   const report = await finalize({ dir });
   assert.equal(report.ok, true, report.output);
@@ -175,6 +185,8 @@ test("challenge: a refuted finding is retracted and an uncertain one goes to Ope
 
   const rendered = await finalize({ dir, render: true });
   assert.match(rendered.output, /For Open Questions/);
+  assert.match(rendered.output, /Retracted by independent challenge[\s\S]*Loose equality[\s\S]*`return a \+ b;`/);
+  assert.match(report.output, /1 retracted \(1 refuted by challenge/);
 
   // Terminal outcomes cannot be challenged back into play.
   await assert.rejects(
@@ -200,6 +212,84 @@ test("challenge input is validated", async (t) => {
     () => noteJson(dir, "c.json", { challenges: [{ id: "nope", outcome: "confirmed", detail: "x" }] }),
     /not a recorded finding id/,
   );
+});
+
+test("refutation: must quote existing code that is not the finding's own evidence", async (t) => {
+  const { dir, cleanup } = await buildRun();
+  t.after(() => cleanup());
+  await noteJson(dir, "f.json", { findings: [HIGH] });
+  const [high] = await findings(dir);
+  const refute = (extra: Record<string, unknown>) =>
+    noteJson(dir, "c.json", {
+      challenges: [{ id: high.id, outcome: "refuted", detail: "Guarded upstream.", ...extra }],
+    });
+
+  await assert.rejects(() => refute({}), /must quote the code that contradicts the claim/);
+  await assert.rejects(() => refute({ evidence: "if (a === b) return 0;" }), /not in calc\.ts/);
+  await assert.rejects(() => refute({ evidence: "  if (a == b)   return 0;" }), /repeats the finding's own quote/);
+  await assert.rejects(
+    () => refute({ evidence: "return a + b;", path: "missing.ts" }),
+    /not in missing\.ts/,
+  );
+  assert.equal((await findings(dir))[0].status, "candidate", "a rejected refutation changes nothing");
+
+  // Stated intent is acceptable evidence for a deliberate behaviour.
+  await writeFile(join(dir, "intent.md"), "# Intent\n\nEqual totals must return 0 by design.\n", "utf8");
+  await refute({ evidence: "Equal totals must return 0 by design.", path: "intent.md" });
+  const [after] = await findings(dir);
+  assert.equal(after.status, "retracted");
+  assert.equal(after.challenge?.evidence?.path, "intent.md");
+});
+
+test("refutation: a protected subject is held as uncertain, never retracted", async (t) => {
+  const { dir, cleanup } = await buildRun();
+  t.after(() => cleanup());
+  const RACE = {
+    ...HIGH,
+    category: "concurrency",
+    problem: "Two callers can race on the shared total and lose an update.",
+    evidence: "return a + b;",
+  };
+  await noteJson(dir, "f.json", { findings: [RACE] });
+  const [race] = await findings(dir);
+
+  const out = await noteJson(dir, "c.json", {
+    challenges: [
+      {
+        id: race.id,
+        outcome: "refuted",
+        detail: "The function is pure; nothing is shared.",
+        evidence: "export function total(a: number, b: number) {",
+        by: "subagent",
+      },
+    ],
+  });
+  assert.match(out, /1 refutation\(s\) of a protected subject held as uncertain/);
+  const [held] = await findings(dir);
+  assert.equal(held.status, "candidate");
+  assert.equal(held.challenge?.outcome, "uncertain");
+  assert.equal(held.challenge?.heldFrom, "refuted");
+  assert.equal(held.challenge?.protectedSubject, "concurrency");
+
+  const report = await finalize({ dir });
+  assert.equal(report.ok, true, report.output);
+  assert.match(report.output, /refutation of a protected subject \(concurrency\) was held as uncertain/);
+  assert.equal((await result(dir)).counts.unconfirmed, 1);
+  const rendered = await finalize({ dir, render: true });
+  assert.match(rendered.output, /refutation held \(protected subject: concurrency\): The function is pure/);
+});
+
+test("protected subjects are recognized from technical vocabulary only", () => {
+  const subject = (problem: string, category = "bug") => protectedSubject({ problem, category });
+  assert.equal(subject("Index is off-by-one and reads past the end."), "memory safety");
+  assert.equal(subject("Possible null pointer dereference when the cache is cold."), "memory safety");
+  assert.equal(subject("The counter is updated without the lock held."), "concurrency");
+  assert.equal(subject("Fine", "concurrency"), "concurrency");
+  assert.equal(subject("The response no longer includes the next-page cursor."), "behaviour or compatibility change");
+  assert.equal(subject("The new timeout parameter is never used."), "unused parameter");
+  assert.equal(subject("The timeout parameter is ignored."), "unused parameter");
+  assert.equal(subject("Pagination skips the last page."), undefined);
+  assert.equal(subject("Clock skew is not handled; Buffer.from is called twice."), undefined);
 });
 
 test("pre-existing findings never block the verdict and are rendered separately", async (t) => {
@@ -332,4 +422,43 @@ test("regression: duplicates and severity corrections apply to recorded findings
     () => noteJson(dir, "bad2.json", { duplicates: [{ id: medium.id, thread: 0 }] }),
     /existing thread/,
   );
+});
+
+test("two findings of one run on the same lines are shortlisted and one can be kept", async (t) => {
+  const { dir, cleanup } = await buildRun();
+  t.after(() => cleanup());
+  // Two reviewers describing the same defect in different words.
+  const twin = {
+    ...HIGH,
+    problem: "Equal amounts short-circuit to zero because == is used.",
+    evidence: "  if (a == b) return 0;\n  return a + b;",
+    fix: "Compare with ===.",
+  };
+  await noteJson(dir, "f.json", { findings: [HIGH, twin, LOW] });
+  const [first, second, low] = await findings(dir);
+
+  const report = await finalize({ dir });
+  assert.match(report.output, /possible duplicates within this run/);
+  assert.match(report.output, new RegExp(`${first.id} \\(calc\\.ts:2\\) ~ ${second.id} \\(calc\\.ts:2\\)`));
+  assert.doesNotMatch(report.output, new RegExp(`~ ${low.id}`));
+
+  await assert.rejects(
+    () => noteJson(dir, "self.json", { duplicates: [{ id: second.id, of: second.id }] }),
+    /another finding of this run/,
+  );
+  await assert.rejects(
+    () =>
+      noteJson(dir, "both.json", {
+        duplicates: [
+          { id: second.id, of: first.id },
+          { id: first.id, of: second.id },
+        ],
+      }),
+    /keep one of the two/,
+  );
+  await noteJson(dir, "dup.json", { duplicates: [{ id: second.id, of: first.id }] });
+  const after = await findings(dir);
+  assert.equal(after.find((f) => f.id === second.id)?.status, "duplicate");
+  assert.equal(after.find((f) => f.id === second.id)?.dupOfFinding, first.id);
+  assert.doesNotMatch((await finalize({ dir })).output, /possible duplicates within this run/);
 });

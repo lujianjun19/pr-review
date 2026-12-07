@@ -4,8 +4,9 @@ import { createHash } from "node:crypto";
 import { AdoClient } from "../ado/client.ts";
 import { RunStore } from "../core/store.ts";
 import { showFile } from "../core/git.ts";
+import { locate } from "../core/locate.ts";
 import { fenceFor, findingMarker, isOpenThreadStatus } from "../core/priorFindings.ts";
-import type { ChangedFile, Finding, ReviewResult, RunMeta, Severity } from "../types.ts";
+import type { ChangedFile, Finding, PriorFinding, ReviewResult, RunMeta, Severity } from "../types.ts";
 
 const SEVERITY_LABEL: Record<Severity, string> = {
   critical: "🔴 **Critical**",
@@ -69,6 +70,8 @@ export function resultFooter(result: ReviewResult): string {
   return (
     `_prr result: ${result.suggestedVerdict} · critical ${c.critical} · high ${c.high} · ` +
     `medium ${c.medium} · low ${c.low} · pre-existing ${c.preExisting} · suppressed ${c.suppressed}` +
+    ` · coverage ${result.coverage.covered}/${result.coverage.total}` +
+    (result.notReviewed !== undefined ? ` · not reviewed ${result.notReviewed}` : "") +
     (result.iterationId !== undefined ? ` · iteration ${result.iterationId}` : "") +
     ` · ${result.sourceSHA.slice(0, 10)}_`
   );
@@ -96,6 +99,16 @@ export interface PostArgs {
   resolution?: "fixed" | "withdrawn";
   /** Optional markdown reply posted on each resolved thread instead of the default text. */
   messageFile?: string;
+  /** Post although the pull request has moved past the reviewed iteration. */
+  allowStale?: boolean;
+  /** Resolve as fixed although the quoted evidence is still present. */
+  confirmFixed?: boolean;
+}
+
+/** What a write did: the report to print and how many writes failed. */
+export interface PostOutcome {
+  output: string;
+  failures: number;
 }
 
 const SUMMARY_KEY = "__summary__";
@@ -110,6 +123,16 @@ const SUMMARY_KEY = "__summary__";
  * else's pull request.
  */
 export async function post(args: PostArgs): Promise<string> {
+  return (await postWithStatus(args)).output;
+}
+
+/**
+ * Like `post`, and also reports how many writes failed.
+ *
+ * A partial failure must not look like success: the caller exits non-zero, so
+ * a pipeline or an agent does not report comments that were never published.
+ */
+export async function postWithStatus(args: PostArgs): Promise<PostOutcome> {
   const modes = [
     args.retract && args.retract.length > 0,
     args.updateSummary,
@@ -148,7 +171,7 @@ export async function post(args: PostArgs): Promise<string> {
     writeFile(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`, "utf8");
 
   if (args.retract && args.retract.length > 0) {
-    return retractFindings({
+    return await retractFindings({
       args,
       client: new AdoClient({ org, project, repo: meta.repo }),
       findings,
@@ -159,10 +182,11 @@ export async function post(args: PostArgs): Promise<string> {
   }
 
   if (args.resolve && args.resolve.length > 0) {
-    return resolveThreads({
+    return await resolveThreads({
       args,
       client: new AdoClient({ org, project, repo: meta.repo }),
       store,
+      findings,
       ledger,
       prId,
       saveLedger,
@@ -170,14 +194,17 @@ export async function post(args: PostArgs): Promise<string> {
   }
 
   if (args.updateSummary) {
-    return updateSummary({
+    return {
+      failures: 0,
+      output: await updateSummary({
       args,
       client: new AdoClient({ org, project, repo: meta.repo }),
       store,
       ledger,
       prId,
       saveLedger,
-    });
+      }),
+    };
   }
 
   // These two exclusions are reported separately because they mean different
@@ -225,10 +252,30 @@ export async function post(args: PostArgs): Promise<string> {
       lines.push(`  ${f.severity} ${f.path}:${f.line} [${f.id}]`);
     }
     if (args.summaryFile) lines.push("  + 1 summary comment");
-    return lines.join("\n");
+    lines.push(
+      "  (posting first checks that the pull request is still at the reviewed iteration " +
+        `${meta.iterationId ?? "?"})`,
+    );
+    return { output: lines.join("\n"), failures: 0 };
   }
 
   const client = new AdoClient({ org, project, repo: meta.repo });
+  const freshnessLines: string[] = [];
+  const needsWrite = pending.length > 0 || (args.summaryFile && ledger[SUMMARY_KEY] === undefined);
+  if (needsWrite) {
+    const freshness = await checkFreshness(client, prId, meta);
+    if (freshness.state === "closed") {
+      throw new Error(`Nothing was posted: ${freshness.detail}.`);
+    }
+    if (freshness.state === "stale" && !args.allowStale) {
+      throw new Error(
+        `Nothing was posted: ${freshness.detail}. The findings describe code the author may already ` +
+          "have changed. Re-run `prr prepare` on the new iteration (use --since to review only the " +
+          "increment), or pass --allow-stale with the user's approval to post against the reviewed iteration.",
+      );
+    }
+    if (freshness.state !== "current") freshnessLines.push(`freshness ${freshness.state}: ${freshness.detail}`);
+  }
   const posted: string[] = [];
   const failed: string[] = [];
 
@@ -245,7 +292,13 @@ export async function post(args: PostArgs): Promise<string> {
   }
 
   let summaryLine = "";
-  if (args.summaryFile) {
+  if (args.summaryFile && failed.length > 0 && ledger[SUMMARY_KEY] === undefined) {
+    // The summary states what was posted. With threads missing it would be
+    // wrong the moment it appeared, so it waits for a retry that succeeds.
+    summaryLine =
+      `summary withheld: ${failed.length} finding thread(s) failed to post. Re-run the same ` +
+      "`prr post` command to retry them; posted threads are not repeated, and the summary follows.";
+  } else if (args.summaryFile) {
     const content = await summaryContent(args.summaryFile, store);
     if (ledger[SUMMARY_KEY] !== undefined) {
       summaryLine =
@@ -264,6 +317,7 @@ export async function post(args: PostArgs): Promise<string> {
   }
 
   const lines = [`posted ${posted.length} thread(s) to PR ${prId}`];
+  lines.push(...freshnessLines);
   lines.push(...posted);
   if (summaryLine) lines.push(summaryLine);
   if (failed.length > 0) {
@@ -289,7 +343,46 @@ export async function post(args: PostArgs): Promise<string> {
   if (terminalExcluded > 0) {
     lines.push(`${terminalExcluded} finding(s) were terminally excluded (duplicate or retracted).`);
   }
-  return lines.join("\n");
+  return { output: lines.join("\n"), failures: failed.length };
+}
+
+interface Freshness {
+  state: "current" | "stale" | "closed" | "unverified";
+  detail: string;
+}
+
+/**
+ * Checks that the pull request is still open at the reviewed iteration.
+ *
+ * Findings describe one pinned revision. Posted after the author pushed again,
+ * they can point at code that is already fixed or moved, so a newer iteration
+ * stops the post unless the user accepts it. A check that cannot run does not
+ * block: the writes that follow would fail on the same connection anyway.
+ */
+async function checkFreshness(client: AdoClient, prId: number, meta: RunMeta): Promise<Freshness> {
+  try {
+    const [pr, iterations] = await Promise.all([client.getPullRequest(prId), client.listIterations(prId)]);
+    if (pr.status && pr.status !== "active") {
+      return { state: "closed", detail: `pull request ${prId} is ${pr.status}` };
+    }
+    const ids = iterations.map((it) => it.id).filter((id) => Number.isInteger(id));
+    if (ids.length === 0 || meta.iterationId === undefined) {
+      return { state: "unverified", detail: "the pull request reported no iterations to compare" };
+    }
+    const latest = Math.max(...ids);
+    if (latest > meta.iterationId) {
+      const head = iterations.find((it) => it.id === latest)?.sourceRefCommit?.commitId;
+      return {
+        state: "stale",
+        detail:
+          `pull request ${prId} is at iteration ${latest}${head ? ` (${head.slice(0, 10)})` : ""}, ` +
+          `but this review covers iteration ${meta.iterationId} (${meta.sourceSHA.slice(0, 10)})`,
+      };
+    }
+    return { state: "current", detail: `iteration ${latest}` };
+  } catch (err) {
+    return { state: "unverified", detail: (err as Error).message.split("\n")[0].slice(0, 160) };
+  }
 }
 
 async function buildThread(
@@ -347,7 +440,7 @@ interface RetractContext {
  * correction is appended rather than edited in, so the record of what was
  * claimed stays visible and auditable.
  */
-async function retractFindings(ctx: RetractContext): Promise<string> {
+async function retractFindings(ctx: RetractContext): Promise<PostOutcome> {
   const { args, client, findings, ledger, prId, saveLedger } = ctx;
   const byId = new Map(findings.map((f) => [f.id, f]));
   const planned: { finding: Finding; threadId: number }[] = [];
@@ -387,7 +480,7 @@ async function retractFindings(ctx: RetractContext): Promise<string> {
       lines.push(`  ${finding.severity} ${finding.path}:${finding.line} -> thread ${threadId}`);
     }
     lines.push(...skipped);
-    return lines.join("\n");
+    return { output: lines.join("\n"), failures: 0 };
   }
 
   const done: string[] = [];
@@ -415,7 +508,7 @@ async function retractFindings(ctx: RetractContext): Promise<string> {
       "The summary comment may now be stale. Re-render it and run `prr post --update-summary`.",
     );
   }
-  return lines.join("\n");
+  return { output: lines.join("\n"), failures: failed.length };
 }
 
 /** The correction appended to a retracted finding's thread. */
@@ -505,6 +598,7 @@ interface ResolveContext {
   args: PostArgs;
   client: AdoClient;
   store: RunStore;
+  findings: Finding[];
   ledger: PostedLedger;
   prId: number;
   saveLedger: () => Promise<void>;
@@ -519,8 +613,8 @@ interface ResolveContext {
  * change of status, because a thread that silently closes looks like it was
  * dismissed rather than settled.
  */
-async function resolveThreads(ctx: ResolveContext): Promise<string> {
-  const { args, client, store, ledger, prId, saveLedger } = ctx;
+async function resolveThreads(ctx: ResolveContext): Promise<PostOutcome> {
+  const { args, client, store, findings, ledger, prId, saveLedger } = ctx;
   const resolution = args.resolution ?? "fixed";
   if (resolution !== "fixed" && resolution !== "withdrawn") {
     throw new Error("--resolution must be fixed or withdrawn.");
@@ -547,6 +641,11 @@ async function resolveThreads(ctx: ResolveContext): Promise<string> {
       skipped.push(`  thread ${threadId} — already ${entry.status}`);
       continue;
     }
+    const veto = await resolveVeto(entry, findings, meta, resolution, args.confirmFixed === true);
+    if (veto) {
+      skipped.push(`  thread ${threadId} — kept open: ${veto}`);
+      continue;
+    }
     planned.push({ threadId, findingId: entry.findingId, ...(entry.path ? { path: entry.path } : {}) });
   }
 
@@ -554,7 +653,7 @@ async function resolveThreads(ctx: ResolveContext): Promise<string> {
     const lines = [`dry run: ${planned.length} thread(s) would be resolved as ${resolution} on PR ${prId}`];
     for (const p of planned) lines.push(`  thread ${p.threadId} (${p.path ?? "?"}, finding ${p.findingId})`);
     lines.push(...skipped);
-    return lines.join("\n");
+    return { output: lines.join("\n"), failures: 0 };
   }
 
   const done: string[] = [];
@@ -577,7 +676,58 @@ async function resolveThreads(ctx: ResolveContext): Promise<string> {
     lines.push(`failed ${failed.length}:`);
     lines.push(...failed);
   }
-  return lines.join("\n");
+  return { output: lines.join("\n"), failures: failed.length };
+}
+
+/** Findings of this run that still assert a defect. */
+function isLive(finding: Finding): boolean {
+  return finding.status !== "retracted" && finding.status !== "duplicate";
+}
+
+/**
+ * Reasons a prior prr thread must stay open, or undefined when none applies.
+ *
+ * Resolving is a judgement the reviewer makes; these checks can only refuse.
+ * A thread stays open when this run reports the same defect again, either by
+ * fingerprint or by a live finding on the lines its evidence now occupies. A
+ * "fixed" resolution also needs the quoted code to be gone, unless the
+ * reviewer confirmed the fix lies elsewhere.
+ */
+async function resolveVeto(
+  entry: PriorFinding,
+  findings: Finding[],
+  meta: RunMeta,
+  resolution: "fixed" | "withdrawn",
+  confirmFixed: boolean,
+): Promise<string | undefined> {
+  const live = findings.filter(isLive);
+  if (live.some((f) => f.id === entry.findingId)) {
+    return `this run reports finding ${entry.findingId} again`;
+  }
+  const path = entry.currentPath ?? entry.path;
+  if (path && entry.evidence && entry.evidenceStillPresent) {
+    const content = await showFile(meta.repoRoot, meta.sourceSHA, path);
+    const at = content ? locate(content, entry.evidence) : undefined;
+    if (at && at !== "ambiguous") {
+      const overlapping = live.find(
+        (f) =>
+          f.path === path &&
+          typeof f.line === "number" &&
+          f.line <= at.endLine &&
+          (f.endLine ?? f.line) >= at.startLine,
+      );
+      if (overlapping) {
+        return `finding ${overlapping.id} of this run sits on the same lines (${path}:${at.startLine})`;
+      }
+    }
+  }
+  if (resolution === "fixed" && entry.evidenceStillPresent === true && !confirmFixed) {
+    return (
+      `its quoted evidence is still in ${path ?? "the file"}; if you confirmed the defect is fixed ` +
+      "elsewhere, re-run with --confirm-fixed"
+    );
+  }
+  return undefined;
 }
 
 function resolutionComment(resolution: "fixed" | "withdrawn", meta: RunMeta): string {

@@ -22,15 +22,17 @@ Only the pull request scope can post comments; the others end at the report.
 
 | Step | Command | Guarantee |
 |---|---|---|
-| Pin and triage | `prr prepare` | Iteration SHAs come from the Azure DevOps API, not from branch names. Every changed file gets a decision and a reason; PR policies/statuses are captured when available. |
-| Context | (part of `prepare`) | `intent.md` (title, description, linked work items; commit messages for a branch), `guidance.md` (`AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, Copilot instruction files governing the changed paths) and a suggested risk tier (0/1/2 human approvers). Rules and guidance are read from the **base** revision, so a change cannot rewrite its own review. |
-| Re-review | (part of `prepare`) | Threads posted by earlier runs are recognized (`prior-findings.json`) with their replies and whether their quoted evidence still exists. |
+| Pin and triage | `prr prepare` | Iteration SHAs come from the Azure DevOps API, not from branch names. Every changed file gets a decision and a reason; PR policies/statuses are captured when available, statuses reduced to the latest state of each check. Git output is independent of the user's git configuration (colour, diff prefixes, textconv, external diff), and a file is binary only by content, so a `.gitattributes` line cannot hide source from review. |
+| Context | (part of `prepare`) | `intent.md` (title, description, linked work items; commit messages for a branch; requirements from `--intent-file`; an unfilled description template is flagged, not repeated), `guidance.md` (`AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, Copilot instruction files governing the changed paths) and a suggested risk tier (0/1/2 human approvers). Rules and guidance are read from the **base** revision, so a change cannot rewrite its own review. |
+| Re-review | (part of `prepare`) | Threads posted by earlier runs are recognized (`prior-findings.json`) with their replies and whether their quoted evidence still exists, following a renamed file to its new path. |
 | Batch | (part of `prepare`) | Risk-ordered batches; an implementation and its tests land together; duplicate multi-target generated outputs collapse to one representative; hard file and token caps. |
-| Read | `payload/bNN.md` | Every diff line is labelled with its real line number in the source revision. |
-| Look further | `prr context`, `prr grep` | Reads and searches the reviewed revision, which works even when the repository has no checkout. Both are capped. |
-| Challenge | `prr note` (`challenges`) | Blocking findings must survive an independent attempt to refute them; refuted ones are retracted, uncertain ones become Open Questions. |
-| Verify | `prr finalize` | A finding whose evidence is not in the source revision is rejected. Lines are resolved from the evidence. Path thresholds and caps are applied. Coverage and challenges are enforced. `result.json` holds counts and a suggested verdict. |
-| Publish | `prr post` | Idempotent by fingerprint — also across iterations — and anchored with `changeTrackingId` so comments survive a new push. Pre-existing defects are withheld unless asked for. `--resolve` closes earlier prr threads only. |
+| Read | `payload/bNN.md` | Every diff line is labelled with its real line number in the source revision. A large JSON change is shown as a key-order-insensitive structural summary (OpenAPI: operations, parameters, schemas) instead of its line diff. |
+| Look further | `prr context`, `prr grep`, `prr diff` | Reads and searches the reviewed revision (or the base with `--rev base`), which works even when the repository has no checkout. Each payload lists the other changed files; `prr diff` shows any of their changes. All are capped, in lines and characters. A failed search is an error, never "no match". |
+| Challenge | `prr note` (`challenges`) | Blocking findings must survive an independent attempt to refute them. A refutation must quote existing code that contradicts the claim; refuted findings are retracted and listed in the report, uncertain ones become Open Questions, and refutations of protected subjects (memory safety, concurrency, compatibility, ...) are held as uncertain. |
+| Claims | `prr note` (`claims`) | Every concrete claim of the description ("X is guarded", "Y is unchanged") is settled against the code as `holds`, `partial`, `contradicted` or `unverifiable`. The quote must be the author's own words in `intent.md`; a claim that holds must cite existing code, one that falls short must lead to a finding or an open question. |
+| Verify | `prr finalize` | A finding whose evidence is not in the source revision is rejected. Lines are resolved from the evidence, across blank lines. Findings of one run on the same lines are shortlisted as possible duplicates. Path thresholds and caps are applied. Coverage, challenges and the description's claims are enforced; a verdict counts only for the exact diff it was recorded against, and a working tree edited after `prepare` blocks. `result.json` holds counts and a suggested verdict. |
+| Validate | `prr exec --record` | Runs one command without a shell, without credential variables in its environment, and with a timeout that stops the whole process tree. The record says whether it ran on the reviewed revision; `--at source` runs it in a temporary worktree at that revision. |
+| Publish | `prr post` | Idempotent by fingerprint — also across iterations — and anchored with `changeTrackingId` so comments survive a new push. Stops when the pull request moved past the reviewed iteration; exits non-zero and holds the summary back when a thread fails. Pre-existing defects are withheld unless asked for. `--resolve` closes earlier prr threads only, and keeps one open while the defect is still reported or quoted. |
 
 ## Requirements
 
@@ -71,12 +73,15 @@ node bin/prr.mjs prepare 123 --since 4      # only what changed since iteration 
 node bin/prr.mjs prepare 123 --depth deep   # quick | standard (default) | deep
 node bin/prr.mjs prepare --branch main
 node bin/prr.mjs prepare --working-tree
+node bin/prr.mjs prepare --branch main --intent-file requirements.md   # review against requirements
 node bin/prr.mjs grep createOrder --files-only
 node bin/prr.mjs context --path src/api/pagination.ts --start 40
+node bin/prr.mjs context --path src/api/pagination.ts --rev base   # before the change
+node bin/prr.mjs diff --path src/api/handler.ts                    # another changed file
 node bin/prr.mjs rules check src/api/pagination.ts
 node bin/prr.mjs note --file findings.json
 node bin/prr.mjs note --batch 2 --all-clean --except src/app.ts=findings
-node bin/prr.mjs exec --record --timeout 300 -- npm test
+node bin/prr.mjs exec --record --timeout 300 --at source -- npm test   # at the reviewed revision
 node bin/prr.mjs finalize
 node bin/prr.mjs finalize --format sarif > findings.sarif
 node bin/prr.mjs finalize --format result   # result.json: counts and suggested verdict
@@ -145,15 +150,44 @@ introduce it). Independent challenges, duplicates and severity corrections are r
 
 ```json
 {
-  "challenges": [{ "id": "<id>", "outcome": "confirmed", "detail": "what was checked", "by": "subagent" }],
+  "challenges": [
+    { "id": "<id>", "outcome": "confirmed", "detail": "what was checked", "by": "subagent" },
+    { "id": "<id>", "outcome": "refuted", "detail": "why it is wrong", "evidence": "contradicting code", "path": "src/a.ts" }
+  ],
   "duplicates": [{ "id": "<id>", "thread": 1234 }],
   "reclassify": [{ "id": "<id>", "severity": "medium" }]
 }
 ```
 
+A refutation's `evidence` must exist verbatim at the source revision (`path` defaults to the
+finding's file; `intent.md` is accepted for a stated intent) and must not repeat the finding's own
+quote. Refutations of protected subjects are held as uncertain, and refuted findings are listed in
+the report rather than dropped silently.
+
 Pre-existing findings are reported in their own section, never affect the verdict, and are posted
 only with `--include-pre-existing`. Every posted comment ends with a `prr finding <id>` line, which is
 how a later run recognizes its own threads; a posted summary ends with a generated `prr result:` line.
+
+## Description claims
+
+The author's description is checked claim by claim, not as a whole. `finalize` blocks at standard
+and deep depth until every concrete claim is settled, whenever the author wrote a description or
+commit messages (a `--since` re-review is not gated):
+
+```json
+{
+  "claims": [
+    { "quote": "negative zero is guarded", "status": "partial", "detail": "rows are not clamped", "finding": "<id>" },
+    { "quote": "Totals use two decimals", "status": "holds", "detail": "checked", "evidence": "return roundTo(value, 2);", "path": "src/format.ts" }
+  ]
+}
+```
+
+`quote` must appear in `intent.md`; `evidence` must exist in `path` at the source revision. A
+`partial` or `contradicted` claim needs a `finding` id or a `question`; `unverifiable` claims are
+reported as validation gaps. Record `{"noClaims": "reason"}` when the description states nothing
+checkable. `finalize --render` lists the checked claims, and `result.json` carries their counts. A
+defect the change claims to fix is never pre-existing.
 
 ## Corrections and retractions
 
@@ -191,6 +225,14 @@ working-tree scope is covered too, including untracked files.
 
 It does **not** measure how many real defects a review finds. That depends on the model, and a
 fixture cannot stand in for it.
+
+### Measuring review quality
+
+`eval/cases/` holds small repositories with seeded, known defects. `prr eval setup` turns a case into
+a git repository to review with the skill; `prr eval score` compares the finalized run with the
+case's defects and reports precision, recall, F1, and where each missed defect went (never found,
+refuted by the challenge, held as an Open Question, suppressed). A manifest of several runs gives a
+micro-averaged total. The scorer is deterministic and calls no model; see `eval/README.md`.
 
 ## Design
 

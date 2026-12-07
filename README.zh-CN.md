@@ -4,17 +4,22 @@
 
 本项目把**可确定的审查工作下沉到代码**，让 Agent 只负责语义判断：
 
-- 固定 Azure DevOps PR iteration 和 commit SHA，并在可用时保存 policy/PR-status 信号
+- 固定 Azure DevOps PR iteration 和 commit SHA，并在可用时保存 policy/PR-status 信号（status 只取每个检查的最新状态）
 - 识别、筛选、排序和分批变更文件；多目标重复生成文件只审一个代表
-- 生成带真实源文件行号的 diff payload，并附上变更意图（标题、描述、关联 Work Item；分支审查用 commit message）
+- git 输出不受用户 git 配置影响（颜色、diff 前缀、textconv、外部 diff）；是否二进制只按内容判断，PR 无法用 `.gitattributes` 把源码标成 binary 来躲过审查
+- 大型 JSON 变更（如生成的 OpenAPI 文档）以忽略键顺序的结构摘要代替行级 diff；未填写的 PR 描述模板会被标出，不再重复进每个 payload
+- 生成带真实源文件行号的 diff payload，并附上变更意图（标题、描述、关联 Work Item；分支审查用 commit message；`--intent-file` 可附加需求或验收标准文件）
 - 从 **base revision** 读取规则和仓库指引（`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、Copilot instructions），PR 无法改写自己的审查规则
 - 给出建议的风险档位（0/1/2 名人工审批人），仅作建议
-- 识别早先 prr 发布的 thread，带上作者回复，并检查其证据在新 revision 是否仍存在
-- 从 source revision 验证 finding 的证据；阻塞级 finding 必须经过独立反驳性复核（challenge）
+- 识别早先 prr 发布的 thread，带上作者回复，并检查其证据在新 revision 是否仍存在（文件改名后跟随到新路径）
+- 从 source revision 验证 finding 的证据；阻塞级 finding 必须经过独立反驳性复核（challenge）；反驳必须引用可校验的代码，受保护主题的反驳只降为 Open Question
+- 每个 payload 列出其他批次的变更文件，`prr diff` 查看任一变更，`--rev base` 读取或搜索变更前的代码；读取按行数和字符数双重限额，搜索失败（如正则无效）直接报错，不会显示成“无匹配”
+- 逐条核对 PR 描述中的具体陈述（claim，如“X 已防护”“Y 行为不变”）：引用必须出自 `intent.md`，成立须引用代码，部分成立或不成立须对应 finding 或待确认问题；未核对完 finalize 会阻断
 - 按路径阈值和 Low 上限抑制 finding；区分本次引入与既有（pre-existing）问题
-- 检查文件覆盖率、去重候选和评论位置，生成 `result.json`（计数和建议 verdict）
+- 检查文件覆盖率、去重候选（含同一次运行中落在相同行的 finding）和评论位置，证据可跨空行定位，生成 `result.json`（计数和建议 verdict）；verdict 只对记录时的那份 diff 有效，working tree 在 `prepare` 后被修改时 finalize 会阻断
 - 生成 Markdown、JSON、SARIF
-- 在用户明确授权后幂等发布 inline comments（跨 iteration 也不重复），并可关闭早先 prr 的 thread
+- `prr exec --record` 运行验证命令时去掉环境中的凭据变量，超时会结束整个进程树，并记录是否在被审 revision 上运行；`--at source` 在临时 worktree 中按被审 revision 运行
+- 在用户明确授权后幂等发布 inline comments（跨 iteration 也不重复），并可关闭早先 prr 的 thread；发布前检查 PR 是否已有更新的 iteration 或已关闭，任一评论发布失败时以非零退出并暂缓 summary；`--resolve` 在本次仍报告同一缺陷或证据仍在时保持 thread 打开
 
 ## 支持的审查范围
 
@@ -42,12 +47,15 @@ node bin/prr.mjs prepare <pr-url-or-id>
 node bin/prr.mjs prepare <pr-url-or-id> --depth deep    # quick | standard（默认）| deep
 node bin/prr.mjs prepare --branch main
 node bin/prr.mjs prepare --working-tree
+node bin/prr.mjs prepare --branch main --intent-file requirements.md   # 按需求文件审查
 node bin/prr.mjs context --path src/example.ts --start 40
+node bin/prr.mjs context --path src/example.ts --rev base   # 变更前的版本
+node bin/prr.mjs diff --path src/other.ts                    # 其他批次的变更文件
 node bin/prr.mjs grep createOrder --files-only
 node bin/prr.mjs rules check src/example.ts
 node bin/prr.mjs note --file findings.json
 node bin/prr.mjs note --batch 2 --all-clean --except src/app.ts=findings
-node bin/prr.mjs exec --record --timeout 300 -- npm test
+node bin/prr.mjs exec --record --timeout 300 --at source -- npm test   # 在被审 revision 上运行
 node bin/prr.mjs finalize
 node bin/prr.mjs finalize --format sarif > findings.sarif
 node bin/prr.mjs finalize --format result
@@ -137,15 +145,41 @@ Finding 可以带 `rationale`（为什么报）和 `preExisting: true`（不是�
 
 ```json
 {
-  "challenges": [{ "id": "<id>", "outcome": "confirmed", "detail": "检查了什么", "by": "subagent" }],
+  "challenges": [
+    { "id": "<id>", "outcome": "confirmed", "detail": "检查了什么", "by": "subagent" },
+    { "id": "<id>", "outcome": "refuted", "detail": "为什么不成立", "evidence": "反驳它的代码", "path": "src/a.ts" }
+  ],
   "duplicates": [{ "id": "<id>", "thread": 1234 }],
   "reclassify": [{ "id": "<id>", "severity": "medium" }]
 }
 ```
 
-`refuted` 会立即撤回该 finding，`uncertain` 会在 finalize 时转入 Open Questions。既有问题单独成节，
+`refuted` 必须在 `evidence` 中逐字引用 source revision 里反驳该结论的代码（`path` 默认为 finding 所在文件，
+陈述的意图可用 `"path": "intent.md"`），且不能照抄 finding 自己的 evidence；校验通过后撤回该 finding，
+并在报告的“Retracted by independent challenge”一节列出，不会静默消失。内存安全、并发、声明一致性、
+行为或兼容性变化、未使用参数这类受保护主题的 refutation 一律按 `uncertain` 处理。
+`uncertain` 会在 finalize 时转入 Open Questions。既有问题单独成节，
 不影响 verdict，只有加 `--include-pre-existing` 才会发布。每条发布的评论末尾带 `prr finding <id>`，
 后续审查据此识别自己的 thread；发布的 Summary 末尾带生成的 `prr result:` 行，便于流水线解析。
+
+## 描述中的陈述（claims）
+
+作者的描述按条核对，而不是整体对照。只要作者写了描述或 commit message，standard 和 deep 深度下
+finalize 会阻断，直到每条具体陈述都有结论（`--since` 复审不阻断）：
+
+```json
+{
+  "claims": [
+    { "quote": "negative zero is guarded", "status": "partial", "detail": "行数据未处理", "finding": "<id>" },
+    { "quote": "Totals use two decimals", "status": "holds", "detail": "已核对", "evidence": "return roundTo(value, 2);", "path": "src/format.ts" }
+  ]
+}
+```
+
+`quote` 必须出现在 `intent.md` 中；`evidence` 必须在 source revision 的 `path` 里存在。`partial` 或
+`contradicted` 必须带 `finding` id 或 `question`；`unverifiable` 作为验证缺口写进 Summary。描述没有可核对的
+陈述时记录 `{"noClaims": "原因"}`。`finalize --render` 会列出核对过的陈述，`result.json` 带有各状态计数。
+本次变更声称已修复的问题，残留部分不算既有问题。
 
 ## 纠错和撤回
 
@@ -169,6 +203,14 @@ npm run build
 ```
 
 每次修改 `src/` 后都要重新构建并提交 `bin/prr.mjs`。
+
+### 审查质量评测
+
+`eval/cases/` 是若干埋了已知缺陷的小型合成变更。`prr eval setup <case> <dir>` 把一个 case 生成 git 仓库
+（`main` 为 base，`feature` 为变更），用本 skill 正常审查后，`prr eval score --truth <case.json>` 把已
+finalize 的 run 与已知缺陷比对，给出 precision、recall、F1，以及每个漏报缺陷的去向（没找到、被 challenge
+反驳、转入 Open Questions、被阈值抑制等）。多个 run 可用 manifest 汇总为 micro 平均。评分是确定性的，
+不调用模型；详见 `eval/README.md`。
 
 **每次提交前必须运行公开安全检查**，确认没有泄露凭据、个人信息或公司信息：
 

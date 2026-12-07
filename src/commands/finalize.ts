@@ -1,12 +1,15 @@
-import { RunStore } from "../core/store.ts";
+import { currentVerdicts, RunStore } from "../core/store.ts";
+import { worktreeDrift } from "../core/git.ts";
 import { resolveEvidence } from "../core/locate.ts";
 import { renderJson, renderSarif } from "../core/sarif.ts";
+import { claimCounts, claimsCheckRequired, renderClaims } from "../core/claims.ts";
 import {
   assertsDependencyApi,
   isValidFindingVerification,
 } from "../core/findingVerification.ts";
 import type {
   ChangedFile,
+  ClaimLedger,
   Finding,
   ReviewDepth,
   ReviewResult,
@@ -137,6 +140,34 @@ function findDuplicateCandidates(
   return out.sort((a, b) => b.score - a.score).slice(0, 3);
 }
 
+/**
+ * Pairs of this run's findings that may describe one defect.
+ *
+ * Parallel reviewers, or two batches reading the same file, report the same
+ * problem in different words. Overlapping lines, or nearby lines with similar
+ * wording, put a pair on the shortlist; whether they share a root cause is the
+ * reviewer's call.
+ */
+export function findOverlappingFindings(findings: Finding[]): [Finding, Finding][] {
+  const located = findings.filter((f) => typeof f.line === "number");
+  const pairs: [Finding, Finding][] = [];
+  for (let i = 0; i < located.length; i++) {
+    for (let j = i + 1; j < located.length; j++) {
+      const a = located[i];
+      const b = located[j];
+      if (a.path !== b.path) continue;
+      const aEnd = a.endLine ?? a.line!;
+      const bEnd = b.endLine ?? b.line!;
+      const overlap = a.line! <= bEnd && b.line! <= aEnd;
+      const near = Math.abs(a.line! - b.line!) <= 3;
+      if (overlap || (near && similarity(`${a.problem} ${a.fix}`, `${b.problem} ${b.fix}`) >= 0.3)) {
+        pairs.push([a, b]);
+      }
+    }
+  }
+  return pairs;
+}
+
 export interface FinalizeArgs {
   dir?: string;
   /** Emit the findings instead of the gate report. */
@@ -239,8 +270,12 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
     if (updated.status === "verified" && updated.challenge?.outcome === "uncertain") {
       updated.status = "unconfirmed";
       notes.push(
-        `  ${finding.id} (${finding.path}): the independent challenge was uncertain; ` +
-          `report it under Open Questions, not Findings`,
+        updated.challenge.heldFrom === "refuted"
+          ? `  ${finding.id} (${finding.path}): a refutation of a protected subject ` +
+              `(${updated.challenge.protectedSubject}) was held as uncertain; report it under ` +
+              `Open Questions with both arguments`
+          : `  ${finding.id} (${finding.path}): the independent challenge was uncertain; ` +
+              `report it under Open Questions, not Findings`,
       );
     }
     verified.push(updated);
@@ -251,7 +286,7 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
   await store.replaceFindings(verified);
 
   const lastVerdict = new Map<string, string>();
-  for (const v of verdicts) lastVerdict.set(v.path, v.verdict);
+  for (const [path, v] of currentVerdicts(files, verdicts)) lastVerdict.set(path, v.verdict);
   const reviewableSet = new Set(reviewablePaths);
   const covered = reviewablePaths.filter((path) => lastVerdict.has(path)).length;
   const missing = reviewablePaths.filter((p) => !lastVerdict.has(p));
@@ -270,10 +305,20 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
     (f) => challengeRequired(depth, f) && f.challenge === undefined,
   );
 
+  const ledger = await store.readClaims();
+  const findingStatus = new Map(verified.map((f) => [f.id, f.status]));
+  // A claim judged partial or contradicted on the strength of a finding has
+  // nothing to stand on once that finding is gone.
+  const unsupportedClaims = ledger.claims.filter(
+    (claim) => claim.finding !== undefined && (findingStatus.get(claim.finding) ?? "retracted") === "retracted",
+  );
+  const claimsMissing =
+    claimsCheckRequired(meta) && ledger.claims.length === 0 && ledger.none === undefined;
+
   if (args.render) {
     if (args.format === "sarif") return { output: renderSarif(verified, meta), ok: true };
     if (args.format === "json") return { output: renderJson(verified, meta), ok: true };
-    return { output: renderFindings(verified, threads), ok: true };
+    return { output: renderFindings(verified, threads, ledger), ok: true };
   }
 
   const lines: string[] = [];
@@ -283,13 +328,16 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
       : `${meta.scope} · ${meta.title} · ${meta.sourceSHA.slice(0, 10)}`,
   );
   const preExisting = publishable.filter((f) => f.preExisting).length;
+  const retracted = verified.filter((f) => f.status === "retracted");
+  const refuted = retracted.filter((f) => f.challenge?.outcome === "refuted").length;
   lines.push(
     `findings: ${publishable.length} verified` +
       (preExisting > 0 ? ` (${preExisting} pre-existing)` : "") +
       `, ${blocked.length} not publishable, ${unconfirmed.length} unconfirmed, ` +
       `${suppressed.length} suppressed, ` +
       `${verified.filter((f) => f.status === "duplicate").length} marked duplicate, ` +
-      `${verified.filter((f) => f.status === "retracted").length} retracted`,
+      `${retracted.length} retracted` +
+      (refuted > 0 ? ` (${refuted} refuted by challenge; state the count in the Summary)` : ""),
   );
   if (suppressed.length > 0) {
     const reasons = new Map<string, number>();
@@ -303,12 +351,30 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
     );
   }
   lines.push(`coverage: ${covered}/${reviewablePaths.length} reviewable files`);
+  if (ledger.claims.length > 0) {
+    const counts = claimCounts(ledger);
+    lines.push(
+      `claims: ${ledger.claims.length} checked · ${counts.holds} holds · ${counts.partial} partial · ` +
+        `${counts.contradicted} contradicted · ${counts.unverifiable} unverifiable` +
+        (counts.unverifiable > 0 ? " (report the unverifiable ones as validation gaps)" : ""),
+    );
+  } else if (ledger.none) {
+    lines.push(`claims: none checkable (${ledger.none.reason})`);
+  }
   if (validations.length > 0) {
     const passed = validations.filter((record) => record.exitCode === 0).length;
     const failed = validations.length - passed;
     lines.push(`validations: ${validations.length} recorded · ${passed} passed · ${failed} failed`);
     for (const record of validations.filter((item) => item.exitCode !== 0).slice(0, 5)) {
       lines.push(`  exit ${record.exitCode}: ${record.command.join(" ")}`);
+    }
+    const elsewhere = validations.filter((record) => record.checkout && !record.checkout.matchesSource);
+    if (elsewhere.length > 0) {
+      lines.push(
+        `  ${elsewhere.length} ran on other code than the reviewed revision; they are not evidence ` +
+          "about the change (re-run with prr exec --record --at source):",
+      );
+      for (const record of elsewhere.slice(0, 5)) lines.push(`    ${record.command.join(" ")}`);
     }
   }
   if (notes.length > 0) {
@@ -329,8 +395,39 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
     lines.push("possible duplicates of existing threads (decide, then re-note as duplicate):");
     lines.push(...dupHints.slice(0, 10));
   }
+  const overlaps = findOverlappingFindings([...publishable, ...unconfirmed]);
+  if (overlaps.length > 0) {
+    lines.push(
+      "possible duplicates within this run (same root cause? keep one and record " +
+        '{"duplicates": [{"id": "<dropped>", "of": "<kept>"}]}):',
+    );
+    lines.push(
+      ...overlaps
+        .slice(0, 10)
+        .map(([a, b]) => `  ${a.id} (${a.path}:${a.line}) ~ ${b.id} (${b.path}:${b.line})`),
+    );
+  }
 
   let ok = true;
+  if (meta.scope === "working-tree") {
+    // Nothing pins a working tree: the verdicts above vouch for the diffs that
+    // were prepared, which only stand while the files still match them.
+    const drift = await worktreeDrift(meta.repoRoot, meta.baseSHA, files);
+    const moved = [
+      ...drift.changed.map((p) => `  changed since prepare: ${p}`),
+      ...drift.added.map((p) => `  new change since prepare: ${p}`),
+      ...drift.removed.map((p) => `  change undone since prepare: ${p}`),
+    ];
+    if (moved.length > 0) {
+      ok = false;
+      lines.push(
+        `BLOCKED: the working tree changed after prepare; re-run \`prr prepare --working-tree\` ` +
+          `and review the changed files again:`,
+      );
+      lines.push(...moved.slice(0, 20));
+      if (moved.length > 20) lines.push(`  ... and ${moved.length - 20} more`);
+    }
+  }
   if (missing.length > 0) {
     ok = false;
     lines.push(`BLOCKED: ${missing.length} reviewable file(s) have no verdict:`);
@@ -352,8 +449,36 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
       ...unchallenged.slice(0, 10).map((f) => `  ${f.id} ${f.severity} ${f.path}:${f.line ?? "?"}`),
     );
   }
+  if (claimsMissing) {
+    ok = false;
+    lines.push(
+      "BLOCKED: the description makes claims about the change that were not checked. Check each " +
+        'concrete claim against the code and record {"claims": [{"quote", "status", "detail", ' +
+        '"evidence", "path", "finding" | "question"}]}, or {"noClaims": "reason"}, with prr note --file.',
+    );
+  }
+  if (unsupportedClaims.length > 0) {
+    ok = false;
+    lines.push(
+      `BLOCKED: ${unsupportedClaims.length} description claim(s) rest on a finding that was retracted ` +
+        "or never recorded; check them again and re-record them:",
+    );
+    lines.push(
+      ...unsupportedClaims
+        .slice(0, 10)
+        .map((claim) => `  ${claim.status} (finding ${claim.finding}): ${claim.quote.slice(0, 100)}`),
+    );
+  }
 
-  const result = buildResult(meta, verified, ok, covered, reviewablePaths.length);
+  const result = buildResult(
+    meta,
+    verified,
+    ok,
+    covered,
+    reviewablePaths.length,
+    ledger,
+    files.length - reviewablePaths.length,
+  );
   await store.writeResult(result);
   lines.push(
     `result: ${result.suggestedVerdict} · blocking ${result.blocking}` +
@@ -375,6 +500,8 @@ export function buildResult(
   ok: boolean,
   covered: number,
   total: number,
+  claims?: ClaimLedger,
+  notReviewed?: number,
 ): ReviewResult {
   const verified = findings.filter((f) => f.status === "verified");
   const current = verified.filter((f) => !f.preExisting);
@@ -393,6 +520,7 @@ export function buildResult(
     depth: meta.depth ?? "standard",
     ok,
     coverage: { covered, total },
+    ...(notReviewed !== undefined ? { notReviewed } : {}),
     counts: {
       critical: count("critical"),
       high: count("high"),
@@ -416,6 +544,7 @@ export function buildResult(
           ? "needs-clarification"
           : "approve",
     ...(meta.riskTier ? { riskTier: meta.riskTier } : {}),
+    ...(claims && claims.claims.length > 0 ? { claims: claimCounts(claims) } : {}),
   };
 }
 
@@ -435,7 +564,15 @@ function renderBlock(f: Finding): string {
   if (f.verification) {
     lines.push(`Verification (${f.verification.method}): ${f.verification.detail}`);
   }
-  if (f.challenge) lines.push(`Challenge (${f.challenge.outcome}): ${f.challenge.detail}`);
+  if (f.challenge) {
+    lines.push(`Challenge (${f.challenge.outcome}): ${f.challenge.detail}`);
+    if (f.challenge.evidence) {
+      lines.push(`Challenge evidence (\`${f.challenge.evidence.path}\`):`);
+      lines.push("```");
+      lines.push(f.challenge.evidence.text.trimEnd());
+      lines.push("```");
+    }
+  }
   if (f.fixedCode) {
     lines.push("Fixed code:");
     lines.push("```");
@@ -443,6 +580,10 @@ function renderBlock(f: Finding): string {
     lines.push("```");
   }
   return lines.join("\n");
+}
+
+function firstLine(text: string): string {
+  return text.trim().split("\n")[0].trim().slice(0, 160);
 }
 
 function bySeverity(a: Finding, b: Finding): number {
@@ -459,11 +600,18 @@ function bySeverity(a: Finding, b: Finding): number {
  * always agrees with what posting would publish: verified findings first,
  * pre-existing ones in their own section, and a count of what was held back.
  */
-export function renderFindings(findings: Finding[], threads: ReviewThread[]): string {
+export function renderFindings(
+  findings: Finding[],
+  threads: ReviewThread[],
+  claims?: ClaimLedger,
+): string {
   const verified = findings.filter((f) => f.status === "verified");
   const current = verified.filter((f) => !f.preExisting).sort(bySeverity);
   const preExisting = verified.filter((f) => f.preExisting).sort(bySeverity);
   const unconfirmed = findings.filter((f) => f.status === "unconfirmed").sort(bySeverity);
+  const refuted = findings
+    .filter((f) => f.status === "retracted" && f.challenge?.outcome === "refuted")
+    .sort(bySeverity);
   const suppressed = findings.filter((f) => f.status === "suppressed").length;
 
   const sections: string[] = [];
@@ -484,10 +632,35 @@ export function renderFindings(findings: Finding[], threads: ReviewThread[]): st
     sections.push(
       "#### For Open Questions (independent challenge was uncertain)\n\n" +
         unconfirmed
-          .map((f) => `- \`${f.path}\` line ${f.line ?? "?"} (${f.severity}): ${f.problem} — challenge: ${f.challenge?.detail ?? ""}`)
+          .map((f) => {
+            const challenge = f.challenge;
+            const held =
+              challenge?.heldFrom === "refuted"
+                ? ` — refutation held (protected subject: ${challenge.protectedSubject}): `
+                : " — challenge: ";
+            const where = challenge?.evidence
+              ? ` (evidence: \`${challenge.evidence.path}\`: \`${firstLine(challenge.evidence.text)}\`)`
+              : "";
+            return `- \`${f.path}\` line ${f.line ?? "?"} (${f.severity}): ${f.problem}${held}${challenge?.detail ?? ""}${where}`;
+          })
           .join("\n"),
     );
   }
+  if (refuted.length > 0) {
+    // Listed rather than dropped silently, so a wrong refutation can still be
+    // noticed by the person reading the report. Never posted.
+    sections.push(
+      "#### Retracted by independent challenge (not reported; count them in the Summary)\n\n" +
+        refuted
+          .map((f) => {
+            const evidence = f.challenge?.evidence;
+            const where = evidence ? ` (evidence: \`${evidence.path}\`: \`${firstLine(evidence.text)}\`)` : "";
+            return `- \`${f.path}\` (${f.severity}): ${f.problem} — refuted: ${f.challenge?.detail ?? ""}${where}`;
+          })
+          .join("\n"),
+    );
+  }
+  if (claims) sections.push(...renderClaims(claims));
 
   const notes: string[] = [];
   if (suppressed > 0) {

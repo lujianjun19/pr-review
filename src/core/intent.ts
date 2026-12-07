@@ -24,11 +24,16 @@ export interface ChangeIntent {
   commits?: string[];
   /** Set when linked work items could not be fetched. */
   workItemsError?: string;
+  /** Requirements or acceptance criteria the reviewer supplied in a file. */
+  requirements?: { source: string; text: string };
 }
 
 const DESCRIPTION_CAP = 4000;
 const WORK_ITEM_FIELD_CAP = 1500;
 const COMMIT_CAP = 400;
+
+/** Largest requirements file accepted, in characters. */
+export const REQUIREMENTS_CAP = 16_000;
 
 /** Upper bound of the intent excerpt repeated in every batch payload. */
 export const PAYLOAD_INTENT_CAP = 2500;
@@ -84,6 +89,51 @@ export function demoteHeadings(text: string): string {
     .join("\n");
 }
 
+/**
+ * Text an author actually wrote in a description, with template scaffolding removed.
+ *
+ * Many repositories pre-fill pull request descriptions with headings, HTML
+ * comments as prompts, and unchecked task boxes. Left untouched, such a
+ * description looks present but says nothing, and repeating it in every payload
+ * costs tokens while suggesting there is intent to check against. Checked
+ * boxes and any other line count as content.
+ */
+export function authoredText(description: string): string {
+  return description
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split("\n")
+    .filter((line) => {
+      const t = line.trim();
+      if (!t) return false;
+      if (/^#{1,6}(\s|$)/.test(t)) return false;
+      if (/^[-*+]\s+\[\s\]/.test(t)) return false;
+      if (/^([-*+]|\d+[.)])\s*$/.test(t)) return false;
+      if (/^([-*_]\s*){3,}$/.test(t)) return false;
+      return true;
+    })
+    .join("\n")
+    .trim();
+}
+
+/** How much of the description the author filled in. */
+export function descriptionState(description: string | undefined): "absent" | "empty" | "template" | "text" {
+  if (description === undefined) return "absent";
+  if (!description.trim()) return "empty";
+  return authoredText(description) ? "text" : "template";
+}
+
+/**
+ * Whether the author wrote anything about the change itself: a filled-in
+ * description or commit messages.
+ *
+ * Such text makes concrete claims ("X is guarded", "Y is unchanged") that a
+ * review has to check one by one. A title, an unfilled template or linked work
+ * items alone state requirements, not claims about what the change does.
+ */
+export function hasAuthoredClaims(intent: ChangeIntent): boolean {
+  return descriptionState(intent.description) === "text" || (intent.commits?.length ?? 0) > 0;
+}
+
 function cap(text: string, limit: number): string {
   const trimmed = text.trim();
   return trimmed.length > limit ? `${trimmed.slice(0, limit)} …[truncated]` : trimmed;
@@ -94,8 +144,13 @@ export function renderIntent(intent: ChangeIntent): string {
   const parts = ["# Change intent", "", `**Title:** ${intent.title}`, ""];
   if (intent.description !== undefined) {
     parts.push("## Description", "");
+    const state = descriptionState(intent.description);
     parts.push(
-      intent.description.trim() ? demoteHeadings(cap(intent.description, DESCRIPTION_CAP)) : "_(empty)_",
+      state === "text"
+        ? demoteHeadings(cap(intent.description, DESCRIPTION_CAP))
+        : state === "template"
+          ? "_(unfilled template: only headings, comments and unchecked boxes; the author wrote nothing)_"
+          : "_(empty)_",
     );
     parts.push("");
   }
@@ -116,6 +171,14 @@ export function renderIntent(intent: ChangeIntent): string {
     parts.push(`_Linked work items unavailable: ${intent.workItemsError}_`, "");
   } else if (intent.workItems) {
     parts.push("_No linked work items._", "");
+  }
+  if (intent.requirements) {
+    parts.push(
+      `## Requirements supplied by the reviewer (${intent.requirements.source})`,
+      "",
+      demoteHeadings(intent.requirements.text.trim()),
+      "",
+    );
   }
   if (intent.commits && intent.commits.length > 0) {
     parts.push("## Commit messages (newest first)", "");

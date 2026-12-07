@@ -43,8 +43,16 @@ const LOCK_PATTERNS = [
   /\.lock$/,
 ];
 
+/**
+ * Paths whose content a tool wrote.
+ *
+ * `build/`, `out/` and `bin/` are deliberately absent: projects keep hand-written
+ * sources there (build scripts, tooling), and a wrong match here is silent,
+ * since the file is listed as stat-only rather than reviewed. A project whose
+ * build output is committed under such a name excludes it in its rules file.
+ */
 const GENERATED_PATTERNS = [
-  /(^|\/)(dist|build|out|coverage|node_modules|vendor|__snapshots__)\//,
+  /(^|\/)(dist|coverage|node_modules|vendor|__snapshots__)\//,
   /\.(generated|gen)\.[^/]+$/,
   /(^|\/)[^/]*\.pb\.[^/]+$/,
   /\.min\.(js|css)$/,

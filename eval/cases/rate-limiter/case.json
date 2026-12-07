@@ -1,0 +1,15 @@
+{
+  "name": "rate-limiter",
+  "description": "A limiter checks its capacity outside the lock that guards the increment, a check-then-act race.",
+  "intent": "Make RateLimiter thread-safe\n\nAdds try_acquire() and release() guarded by a lock so the limiter can be shared between worker threads.",
+  "defects": [
+    {
+      "id": "D1",
+      "path": "app/limiter.py",
+      "evidence": "        if self.count >= self.limit:",
+      "severity": "high",
+      "category": "concurrency",
+      "description": "The capacity check runs before the lock is taken, so two threads can both pass it and push count past the limit."
+    }
+  ]
+}

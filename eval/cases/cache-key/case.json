@@ -1,0 +1,23 @@
+{
+  "name": "cache-key",
+  "description": "A cache gains expiry in the wrong unit, and a new caller builds a key that ignores one of its inputs.",
+  "intent": "Add expiry to the in-memory cache and cache user lookups\n\nEntries now expire after ttlSeconds. getUser() caches lookups for five minutes.",
+  "defects": [
+    {
+      "id": "D1",
+      "path": "src/cache.ts",
+      "evidence": "expires: Date.now() + ttlSeconds,",
+      "severity": "medium",
+      "category": "bug",
+      "description": "Date.now() is in milliseconds but ttlSeconds is added unscaled, so entries expire about a thousand times too early."
+    },
+    {
+      "id": "D2",
+      "path": "src/users.ts",
+      "evidence": "const key = `user:${id}`;",
+      "severity": "high",
+      "category": "bug",
+      "description": "The cache key omits includeDeleted, so a lookup that includes deleted users can be served to one that must not, and the reverse."
+    }
+  ]
+}
