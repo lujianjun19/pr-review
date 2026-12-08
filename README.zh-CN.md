@@ -19,7 +19,7 @@
 - 检查文件覆盖率、去重候选（含同一次运行中落在相同行的 finding）和评论位置，证据可跨空行定位，生成 `result.json`（计数和建议 verdict）；verdict 只对记录时的那份 diff 有效，working tree 在 `prepare` 后被修改时 finalize 会阻断
 - 生成 Markdown、JSON、SARIF
 - `prr exec --record` 运行验证命令时去掉环境中的凭据变量，超时会结束整个进程树，并记录是否在被审 revision 上运行；`--at source` 在临时 worktree 中按被审 revision 运行
-- 在用户明确授权后幂等发布 inline comments（跨 iteration 也不重复），并可关闭早先 prr 的 thread；发布前检查 PR 是否已有更新的 iteration 或已关闭，任一评论发布失败时以非零退出并暂缓 summary；`--resolve` 在本次仍报告同一缺陷或证据仍在时保持 thread 打开
+- 在用户明确授权后幂等发布 inline comments（跨 iteration 也不重复），并可关闭早先 prr 的 thread；发布前检查 PR 是否已有更新的 iteration 或已关闭（检查无法完成时会重试，仍失败则停止发布），任一评论发布失败时以非零退出并暂缓 summary；`--resolve` 在本次仍报告同一缺陷或证据仍在时保持 thread 打开
 
 ## 支持的审查范围
 

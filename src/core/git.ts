@@ -113,7 +113,8 @@ export async function hasCommit(cwd: string, sha: string): Promise<boolean> {
  * A shallow fetch of the two exact commits is enough for `git diff A B`, which
  * needs the trees rather than shared history, so a full clone or a deep
  * history fetch is never required. The credential is passed as a one-shot
- * http.extraHeader instead of being written to any git config.
+ * http.extraHeader instead of being written to any git config, and is removed
+ * from the failure message, which otherwise repeats the full command line.
  */
 export async function fetchCommits(
   cwd: string,
@@ -138,7 +139,7 @@ export async function fetchCommits(
       url,
       ...missing,
     ],
-    { cwd },
+    { cwd, secrets: [authHeader] },
   );
 }
 

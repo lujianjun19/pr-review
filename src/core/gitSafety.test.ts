@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../util/proc.ts";
-import { commitMessages, fileDiff, grepAtRev, grepFilesAtRev, listChanges, WORKTREE } from "./git.ts";
+import { commitMessages, fetchCommits, fileDiff, grepAtRev, grepFilesAtRev, listChanges, WORKTREE } from "./git.ts";
 import { classify, triage } from "./triage.ts";
 import { isReviewConfiguration } from "./guidance.ts";
 import { locate } from "./locate.ts";
@@ -204,4 +204,21 @@ test("--files-only counts files, not the first hundred matching lines", async (t
   const { files, truncated } = await grepFilesAtRev(root, head, "use()", { max: 100 });
   assert.deepEqual(files.sort(), ["src/few.ts", "src/many.ts", "src/ünïcode.ts"]);
   assert.equal(truncated, false);
+});
+
+test("a failed fetch reports the error without the credential it was given", async (t) => {
+  const { root } = await repo(t);
+  // Synthetic credential; never a real token.
+  const header = "Bearer synthetic-fetch-credential"; // public-safety: allow
+  const missing = join(root, "no-such-remote");
+  await assert.rejects(
+    () => fetchCommits(root, missing, ["d".repeat(40)], header),
+    (err: unknown) => {
+      const message = (err as Error).message;
+      assert.doesNotMatch(message, /synthetic-fetch-credential/);
+      assert.match(message, /http\.extraHeader=Authorization: \*\*\* fetch/);
+      assert.match(message, /no-such-remote/, "the git error itself is kept");
+      return true;
+    },
+  );
 });

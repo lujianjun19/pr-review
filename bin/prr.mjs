@@ -17,6 +17,22 @@ var ProcError = class extends Error {
     this.code = code;
   }
 };
+var REDACTED = "***";
+function redact(text, secrets = []) {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join(REDACTED);
+  }
+  return out.replace(/(Authorization:\s*(?:[A-Za-z]+\s+)?)(?!\*\*\*)\S+/gi, `$1${REDACTED}`);
+}
+function procError(cmd, args, stderr, fallback, code, secrets) {
+  const safeStderr = redact(stderr, secrets);
+  return new ProcError(
+    redact(`${cmd} ${args.join(" ")} failed: ${safeStderr || fallback}`, secrets),
+    safeStderr,
+    code
+  );
+}
 async function run(cmd, args, opts = {}) {
   try {
     const { stdout } = await execFileAsync(cmd, args, {
@@ -34,11 +50,7 @@ async function run(cmd, args, opts = {}) {
     }
     if (opts.allowFailure) return "";
     const stderr = (e.stderr ?? "").toString().trim();
-    throw new ProcError(
-      `${cmd} ${args.join(" ")} failed: ${stderr || e.message}`,
-      stderr,
-      code
-    );
+    throw procError(cmd, args, stderr, e.message, code, opts.secrets);
   }
 }
 async function runBytes(cmd, args, opts = {}) {
@@ -54,10 +66,13 @@ async function runBytes(cmd, args, opts = {}) {
     if (opts.allowFailure) return Buffer.alloc(0);
     const e = err;
     const stderr = (e.stderr ?? "").toString().trim();
-    throw new ProcError(
-      `${cmd} ${args.join(" ")} failed: ${stderr || e.message}`,
+    throw procError(
+      cmd,
+      args,
       stderr,
-      typeof e.code === "number" ? e.code : null
+      e.message,
+      typeof e.code === "number" ? e.code : null,
+      opts.secrets
     );
   }
 }
@@ -400,7 +415,7 @@ async function fetchCommits(cwd, url, shas, authHeader) {
       url,
       ...missing
     ],
-    { cwd }
+    { cwd, secrets: [authHeader] }
   );
 }
 function splitZ(out) {
@@ -4238,7 +4253,7 @@ async function postWithStatus(args) {
     }
     if (args.summaryFile) lines2.push("  + 1 summary comment");
     lines2.push(
-      `  (posting first checks that the pull request is still at the reviewed iteration ${meta.iterationId ?? "?"})`
+      `  (posting first checks that the pull request is still at the reviewed iteration ${meta.iterationId ?? "?"}, and stops if it cannot check)`
     );
     return { output: lines2.join("\n"), failures: 0 };
   }
@@ -4253,6 +4268,11 @@ async function postWithStatus(args) {
     if (freshness.state === "stale" && !args.allowStale) {
       throw new Error(
         `Nothing was posted: ${freshness.detail}. The findings describe code the author may already have changed. Re-run \`prr prepare\` on the new iteration (use --since to review only the increment), or pass --allow-stale with the user's approval to post against the reviewed iteration.`
+      );
+    }
+    if (freshness.state === "unverified" && !args.allowStale) {
+      throw new Error(
+        `Nothing was posted: could not confirm that pull request ${prId} is still at the reviewed iteration ${meta.iterationId ?? "?"} (${freshness.detail}). Re-run the same command when the connection works, or pass --allow-stale with the user's approval to post without the check.`
       );
     }
     if (freshness.state !== "current") freshnessLines.push(`freshness ${freshness.state}: ${freshness.detail}`);
@@ -4317,6 +4337,17 @@ async function postWithStatus(args) {
   return { output: lines.join("\n"), failures: failed.length };
 }
 async function checkFreshness(client, prId, meta) {
+  let last = { state: "unverified", detail: "the check did not run" };
+  for (let attempt = 0; attempt < FRESHNESS_ATTEMPTS; attempt++) {
+    if (attempt > 0) await new Promise((resolve4) => setTimeout(resolve4, FRESHNESS_RETRY_MS * attempt));
+    last = await checkFreshnessOnce(client, prId, meta);
+    if (!last.transient) return last;
+  }
+  return last;
+}
+var FRESHNESS_ATTEMPTS = 3;
+var FRESHNESS_RETRY_MS = 250;
+async function checkFreshnessOnce(client, prId, meta) {
   try {
     const [pr, iterations] = await Promise.all([client.getPullRequest(prId), client.listIterations(prId)]);
     if (pr.status && pr.status !== "active") {
@@ -4336,7 +4367,7 @@ async function checkFreshness(client, prId, meta) {
     }
     return { state: "current", detail: `iteration ${latest}` };
   } catch (err) {
-    return { state: "unverified", detail: err.message.split("\n")[0].slice(0, 160) };
+    return { state: "unverified", detail: err.message.split("\n")[0].slice(0, 160), transient: true };
   }
 }
 async function buildThread(meta, finding, file) {
@@ -4599,7 +4630,7 @@ function childEnvironment(env) {
   }
   return { env: out, withheld: withheld.sort() };
 }
-function redact(text) {
+function redact2(text) {
   let result = text;
   for (const key of SECRET_ENV_KEYS) {
     const secret = process.env[key];
@@ -4635,7 +4666,7 @@ async function recordExec(args) {
     const started = Date.now();
     const run2 = await runTree(args.command, cwd, env, Math.max(1, args.timeoutSeconds ?? 300) * 1e3);
     const record = {
-      command: args.command.map(redact),
+      command: args.command.map(redact2),
       cwd: ownTree ? `(temporary worktree at ${meta.sourceSHA.slice(0, 10)})` : cwd,
       sourceSHA: meta.sourceSHA,
       checkout,
@@ -4644,8 +4675,8 @@ async function recordExec(args) {
       durationMs: Date.now() - started,
       exitCode: run2.exitCode,
       timedOut: run2.timedOut,
-      stdout: truncate(redact(run2.stdout.trimEnd())),
-      stderr: truncate(redact(run2.stderr.trimEnd()))
+      stdout: truncate(redact2(run2.stdout.trimEnd())),
+      stderr: truncate(redact2(run2.stderr.trimEnd()))
     };
     await store.appendValidation(record);
     const lines = [
@@ -5382,9 +5413,10 @@ Usage:
       Publish verified findings as inline threads. Requires explicit user
       approval. Idempotent: a finding already posted, by this run or an earlier
       one, is never posted again. Pre-existing findings are withheld by default.
-      Stops when the pull request has a newer iteration than the one reviewed
-      (--allow-stale overrides) or is no longer active. Exits non-zero when any
-      thread fails to post; the summary is then held back until a retry.
+      Stops when the pull request has a newer iteration than the one reviewed,
+      or when that cannot be checked (--allow-stale overrides both), or when it
+      is no longer active. Exits non-zero when any thread fails to post; the
+      summary is then held back until a retry.
 
   prr post --retract <id>[,<id>...] [--dry-run] [--dir <run>]
       Append a correction to each posted finding's thread and close it. The

@@ -547,7 +547,9 @@ node "<skill>/bin/prr.mjs" post [--min-severity medium] [--summary <path.md>]
 Critical and High are posted by default; Medium and Low require the user to say so. Pre-existing
 findings need `--include-pre-existing`. Posting first checks the pull request: it stops when the
 author pushed a newer iteration than the one reviewed (re-review it with `--since`, or add
-`--allow-stale` only with the user's approval) or when the pull request is no longer active. If any
+`--allow-stale` only with the user's approval), when the pull request is no longer active, or when
+the check itself cannot reach Azure DevOps (retry later; `--allow-stale` skips it only with the
+user's approval). If any
 thread fails to post, `post` exits non-zero and holds the summary back; re-run the same command to
 retry. Posting is idempotent — a finding (also one posted by an
 earlier run), retraction correction, or identical summary correction is never posted twice — and

@@ -392,6 +392,62 @@ test("posting stops when the pull request moved past the reviewed iteration", as
   assert.equal(writes.length, 1);
 });
 
+test("posting stops when the iteration check cannot reach Azure DevOps", async (t) => {
+  const { dir, cleanup } = await buildAdoRun(verifiedFinding());
+  t.after(() => cleanup());
+  const reads: string[] = [];
+  const writes: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    if (freshnessReply(String(input))) {
+      reads.push(String(input));
+      throw new TypeError("fetch failed");
+    }
+    writes.push(`${init?.method} ${String(input)}`);
+    return jsonResponse({ id: 1 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  await assert.rejects(() => post({ dir }), /Nothing was posted: could not confirm .* iteration 3 \(fetch failed\)/);
+  assert.equal(writes.length, 0, "an unconfirmed iteration must not be posted against");
+  assert.ok(reads.length > 2, "a transient failure is retried before giving up");
+
+  const allowed = await post({ dir, allowStale: true });
+  assert.match(allowed, /posted 1 thread/);
+  assert.match(allowed, /freshness unverified: fetch failed/);
+  assert.equal(writes.length, 1);
+});
+
+test("a transient failure of the iteration check is retried and the post goes ahead", async (t) => {
+  const { dir, cleanup } = await buildAdoRun(verifiedFinding());
+  t.after(() => cleanup());
+  let failures = 2;
+  const writes: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const fresh = freshnessReply(String(input));
+    if (fresh) {
+      if (failures > 0) {
+        failures--;
+        throw new TypeError("fetch failed");
+      }
+      return fresh;
+    }
+    writes.push(`${init?.method} ${String(input)}`);
+    return jsonResponse({ id: 1 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const output = await post({ dir });
+  assert.match(output, /posted 1 thread/);
+  assert.doesNotMatch(output, /freshness/);
+  assert.equal(writes.length, 1);
+});
+
 test("posting stops on a pull request that is no longer active", async (t) => {
   const { dir, cleanup } = await buildAdoRun(verifiedFinding());
   t.after(() => cleanup());

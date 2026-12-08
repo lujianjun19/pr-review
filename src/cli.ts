@@ -139,9 +139,10 @@ Usage:
       Publish verified findings as inline threads. Requires explicit user
       approval. Idempotent: a finding already posted, by this run or an earlier
       one, is never posted again. Pre-existing findings are withheld by default.
-      Stops when the pull request has a newer iteration than the one reviewed
-      (--allow-stale overrides) or is no longer active. Exits non-zero when any
-      thread fails to post; the summary is then held back until a retry.
+      Stops when the pull request has a newer iteration than the one reviewed,
+      or when that cannot be checked (--allow-stale overrides both), or when it
+      is no longer active. Exits non-zero when any thread fails to post; the
+      summary is then held back until a retry.
 
   prr post --retract <id>[,<id>...] [--dry-run] [--dir <run>]
       Append a correction to each posted finding's thread and close it. The

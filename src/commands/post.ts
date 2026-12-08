@@ -254,7 +254,7 @@ export async function postWithStatus(args: PostArgs): Promise<PostOutcome> {
     if (args.summaryFile) lines.push("  + 1 summary comment");
     lines.push(
       "  (posting first checks that the pull request is still at the reviewed iteration " +
-        `${meta.iterationId ?? "?"})`,
+        `${meta.iterationId ?? "?"}, and stops if it cannot check)`,
     );
     return { output: lines.join("\n"), failures: 0 };
   }
@@ -272,6 +272,13 @@ export async function postWithStatus(args: PostArgs): Promise<PostOutcome> {
         `Nothing was posted: ${freshness.detail}. The findings describe code the author may already ` +
           "have changed. Re-run `prr prepare` on the new iteration (use --since to review only the " +
           "increment), or pass --allow-stale with the user's approval to post against the reviewed iteration.",
+      );
+    }
+    if (freshness.state === "unverified" && !args.allowStale) {
+      throw new Error(
+        `Nothing was posted: could not confirm that pull request ${prId} is still at the reviewed ` +
+          `iteration ${meta.iterationId ?? "?"} (${freshness.detail}). Re-run the same command when the ` +
+          "connection works, or pass --allow-stale with the user's approval to post without the check.",
       );
     }
     if (freshness.state !== "current") freshnessLines.push(`freshness ${freshness.state}: ${freshness.detail}`);
@@ -349,6 +356,8 @@ export async function postWithStatus(args: PostArgs): Promise<PostOutcome> {
 interface Freshness {
   state: "current" | "stale" | "closed" | "unverified";
   detail: string;
+  /** The check failed to run, so another attempt may succeed. */
+  transient?: boolean;
 }
 
 /**
@@ -356,10 +365,25 @@ interface Freshness {
  *
  * Findings describe one pinned revision. Posted after the author pushed again,
  * they can point at code that is already fixed or moved, so a newer iteration
- * stops the post unless the user accepts it. A check that cannot run does not
- * block: the writes that follow would fail on the same connection anyway.
+ * stops the post unless the user accepts it. A check that cannot run stops the
+ * post too: a failed read says nothing about the writes, which can succeed on
+ * the next request, so posting would rest on an iteration nobody confirmed.
+ * Transient failures are retried before giving up.
  */
 async function checkFreshness(client: AdoClient, prId: number, meta: RunMeta): Promise<Freshness> {
+  let last: Freshness = { state: "unverified", detail: "the check did not run" };
+  for (let attempt = 0; attempt < FRESHNESS_ATTEMPTS; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, FRESHNESS_RETRY_MS * attempt));
+    last = await checkFreshnessOnce(client, prId, meta);
+    if (!last.transient) return last;
+  }
+  return last;
+}
+
+const FRESHNESS_ATTEMPTS = 3;
+const FRESHNESS_RETRY_MS = 250;
+
+async function checkFreshnessOnce(client: AdoClient, prId: number, meta: RunMeta): Promise<Freshness> {
   try {
     const [pr, iterations] = await Promise.all([client.getPullRequest(prId), client.listIterations(prId)]);
     if (pr.status && pr.status !== "active") {
@@ -381,7 +405,7 @@ async function checkFreshness(client: AdoClient, prId: number, meta: RunMeta): P
     }
     return { state: "current", detail: `iteration ${latest}` };
   } catch (err) {
-    return { state: "unverified", detail: (err as Error).message.split("\n")[0].slice(0, 160) };
+    return { state: "unverified", detail: (err as Error).message.split("\n")[0].slice(0, 160), transient: true };
   }
 }
 
