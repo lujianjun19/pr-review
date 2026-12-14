@@ -1,0 +1,6 @@
+{
+  "name": "inclusive-range",
+  "description": "A correct inclusive range next to an exclusive one: a loop bound that looks off by one but is intended and tested. Every finding is a false positive.",
+  "intent": "Add rangeInclusive()\n\nrangeInclusive(start, end) returns the numbers from start to end with both ends included, and an empty list when end is before start.",
+  "defects": []
+}

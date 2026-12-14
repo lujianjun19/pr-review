@@ -1,5 +1,6 @@
 import { currentVerdicts, RunStore } from "../core/store.ts";
 import { worktreeDrift } from "../core/git.ts";
+import { snapshotDrift } from "../core/snapshot.ts";
 import { resolveEvidence } from "../core/locate.ts";
 import { renderJson, renderSarif } from "../core/sarif.ts";
 import { claimCounts, claimsCheckRequired, renderClaims } from "../core/claims.ts";
@@ -409,9 +410,24 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
   }
 
   let ok = true;
-  if (meta.scope === "working-tree") {
-    // Nothing pins a working tree: the verdicts above vouch for the diffs that
-    // were prepared, which only stand while the files still match them.
+  let changedSinceSnapshot: string[] | undefined;
+  if (meta.scope === "working-tree" && meta.snapshot) {
+    // The review read a captured snapshot, so later edits cannot invalidate
+    // what was verified; they only mean the report describes an earlier state.
+    const drift = await snapshotDrift(meta.repoRoot, meta.baseSHA, meta.snapshot, files);
+    changedSinceSnapshot = [...drift.changed, ...drift.added, ...drift.removed].sort();
+    if (changedSinceSnapshot.length > 0) {
+      lines.push(
+        `NOTE: ${changedSinceSnapshot.length} file(s) changed after the snapshot of ` +
+          `${meta.snapshot.capturedAt}; this review describes the snapshot. Say so in the Summary, ` +
+          "or re-run `prr prepare --working-tree` to review the current files:",
+      );
+      lines.push(...changedSinceSnapshot.slice(0, 20).map((p) => `  ${p}`));
+      if (changedSinceSnapshot.length > 20) lines.push(`  ... and ${changedSinceSnapshot.length - 20} more`);
+    }
+  } else if (meta.scope === "working-tree") {
+    // Prepared before snapshots existed: nothing pins the working tree, so the
+    // verdicts only stand while the files still match the prepared diffs.
     const drift = await worktreeDrift(meta.repoRoot, meta.baseSHA, files);
     const moved = [
       ...drift.changed.map((p) => `  changed since prepare: ${p}`),
@@ -470,15 +486,18 @@ export async function finalize(args: FinalizeArgs): Promise<{ output: string; ok
     );
   }
 
-  const result = buildResult(
-    meta,
-    verified,
-    ok,
-    covered,
-    reviewablePaths.length,
-    ledger,
-    files.length - reviewablePaths.length,
-  );
+  const result = {
+    ...buildResult(
+      meta,
+      verified,
+      ok,
+      covered,
+      reviewablePaths.length,
+      ledger,
+      files.length - reviewablePaths.length,
+    ),
+    ...(changedSinceSnapshot && changedSinceSnapshot.length > 0 ? { changedSinceSnapshot } : {}),
+  };
   await store.writeResult(result);
   lines.push(
     `result: ${result.suggestedVerdict} · blocking ${result.blocking}` +

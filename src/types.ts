@@ -5,6 +5,8 @@
  * the reviewing agent. Everything written into the run directory conforms to
  * one of them, so a change here is a breaking change for SKILL.md as well.
  */
+import type { InputIdentity } from "./core/inputIdentity.ts";
+import type { WorktreeSnapshot } from "./core/snapshot.ts";
 
 export type FileDecision = "review" | "stat-only" | "skip";
 
@@ -115,7 +117,10 @@ export interface RunMeta {
   iterationId?: number;
   /** When set, only changes since this iteration are in scope. */
   compareTo?: number;
-  /** Revision under review. The WORKTREE sentinel for a working-tree review. */
+  /**
+   * Revision under review. For a working-tree review, the tree of its captured
+   * snapshot; the WORKTREE sentinel in runs prepared before snapshots existed.
+   */
   sourceSHA: string;
   targetSHA: string;
   /** Merge base. Taken from the iteration's commonRefCommit for a pull request. */
@@ -138,6 +143,13 @@ export interface RunMeta {
    * prepared before the claims check existed, which are never gated on it.
    */
   intentClaims?: boolean;
+  /**
+   * Identity of the review input the verdicts are recorded against. Absent in
+   * runs prepared before it existed, which a later prepare treats as changed.
+   */
+  inputIdentity?: InputIdentity;
+  /** The captured working tree a working-tree review reads. */
+  snapshot?: WorktreeSnapshot;
 }
 
 export type Severity = "critical" | "high" | "medium" | "low";
@@ -392,6 +404,11 @@ export interface ReviewResult {
   prId?: number;
   iterationId?: number;
   sourceSHA: string;
+  /**
+   * Paths of a working-tree review that changed after its snapshot was taken.
+   * The review describes the snapshot; these edits are not part of it.
+   */
+  changedSinceSnapshot?: string[];
   depth: ReviewDepth;
   ok: boolean;
   coverage: { covered: number; total: number };

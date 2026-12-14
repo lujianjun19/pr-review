@@ -24,7 +24,9 @@ it survives edits to the case) or `startLine`/`endLine`:
   "severity": "high", "category": "bug", "description": "The loop bound excludes the last page." }
 ```
 
-`clean-refactor` has no defects: every finding there is a false positive. Keep cases small,
+`clean-refactor` and `inclusive-range` have no defects: every finding there is a false positive.
+`csv-trim-contract` needs a second changed file to see the defect, and `key-validation-claim`
+tests a description claim the code only partly keeps. Keep cases small,
 neutral and synthetic (pagination, caching, parsing, concurrency primitives), with one or two
 defects each, and give every defect a description a reviewer would agree with. A case's tests may
 pass while the defect is present; that is realistic.
@@ -64,10 +66,13 @@ To score several runs, write a manifest (paths relative to it) and get a micro-a
 
 ```json
 { "cases": [
-  { "truth": "eval/cases/pagination-last-page/case.json", "dir": "/path/to/run-dir" },
+  { "truth": "eval/cases/pagination-last-page/case.json", "dir": "/path/to/run-dir", "label": "model and host" },
   { "truth": "eval/cases/cache-key/case.json", "dir": "/path/to/another-run-dir" }
 ] }
 ```
+
+Every scored case reports the toolkit version and depth recorded by its run. The toolkit cannot know
+which model or host reviewed, so put that in the optional `label`.
 
 ```bash
 node bin/prr.mjs eval score --manifest manifest.json [--format json]

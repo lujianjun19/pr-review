@@ -176,8 +176,8 @@ test("parseGrepOutput strips the revision prefix and keeps colons in the text", 
     `${sha}:src/app/user.ts:88:  return { a: 1 };`,
   ].join("\n");
   assert.deepEqual(parseGrepOutput(sha, out), [
-    { path: "src/app/user.ts", line: 42, text: 'const url = "https://example.com";' },
-    { path: "src/app/user.ts", line: 88, text: "return { a: 1 };" },
+    { path: "src/app/user.ts", line: 42, text: 'const url = "https://example.com";', indent: 2 },
+    { path: "src/app/user.ts", line: 88, text: "return { a: 1 };", indent: 2 },
   ]);
 });
 

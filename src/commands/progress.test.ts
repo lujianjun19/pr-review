@@ -10,6 +10,7 @@ import { currentVerdicts, RunStore } from "../core/store.ts";
 import { prepare } from "./prepare.ts";
 import { noteBatch } from "./note.ts";
 import { finalize } from "./finalize.ts";
+import { readContext, searchRevision } from "./inspect.ts";
 import type { ChangedFile, FileVerdict } from "../types.ts";
 
 // Isolate from the developer's own rule file, which loadRules reads as the user layer.
@@ -82,29 +83,65 @@ test("working tree: a file removed from the index but recreated is one reviewabl
   assert.match(payload, /2\+export const first = 0;/);
 });
 
-test("working tree: edits after prepare block finalize instead of riding on old verdicts", async (t) => {
-  const { root, put } = await fixture(t);
+test("working tree: the review reads its snapshot, and later edits are reported, not reviewed", async (t) => {
+  const { root, git, put } = await fixture(t);
   await put("src/page.ts", "export const size = 20;\nexport const first = 1;\n");
   await put("src/cache.ts", "export const ttl = 120;\n");
+  const indexBefore = await readFile(join(root, ".git", "index"));
+  const objectsBefore = await git(["count-objects"]);
 
-  const dir = runDirOf(await prepare({ workingTree: true, repo: root }));
+  const prepared = await prepare({ workingTree: true, repo: root });
+  const dir = runDirOf(prepared);
+  assert.match(prepared, /^snapshot [0-9a-f]{10} · base/m);
   await noteBatch({ dir, batch: 1, allClean: true, exceptions: new Map() });
-  assert.equal((await finalize({ dir })).ok, true);
+  // The capture never touches the user's index, refs or object store.
+  assert.deepEqual(await readFile(join(root, ".git", "index")), indexBefore);
+  assert.equal(await git(["status", "--porcelain"]), " M src/cache.ts\n M src/page.ts");
+  assert.equal(await git(["count-objects"]), objectsBefore);
 
   // Edited after the reviewer read the payload, without preparing again.
   await put("src/page.ts", "export const size = 20;\nexport const first = 1;\nexport const last = -1;\n");
   await put("src/extra.ts", "export const extra = true;\n");
-  const drifted = await finalize({ dir });
-  assert.equal(drifted.ok, false);
-  assert.match(drifted.output, /BLOCKED: the working tree changed after prepare/);
-  assert.match(drifted.output, /changed since prepare: src\/page\.ts/);
-  assert.match(drifted.output, /new change since prepare: src\/extra\.ts/);
-  const result = JSON.parse(await readFile(join(dir, "result.json"), "utf8"));
-  assert.equal(result.suggestedVerdict, "incomplete");
+  await put("src/cache.ts", "export const ttl = 60;\n");
 
-  // Preparing again keeps only the verdict whose diff is unchanged.
+  // Reads still show the snapshot, so a quote from the payload still verifies.
+  assert.doesNotMatch(await readContext({ path: "src/page.ts", dir }), /last/);
+  assert.match(await readContext({ path: "src/cache.ts", dir }), /ttl = 120/);
+  assert.match(await searchRevision({ pattern: "ttl = 120", dir }), /src\/cache\.ts:1:/);
+  await assert.rejects(() => readContext({ path: "src/extra.ts", dir }), /does not exist/);
+
+  const finished = await finalize({ dir });
+  assert.equal(finished.ok, true, finished.output);
+  assert.match(finished.output, /NOTE: 3 file\(s\) changed after the snapshot/);
+  assert.match(finished.output, /^ {2}src\/extra\.ts$/m);
+  const result = JSON.parse(await readFile(join(dir, "result.json"), "utf8"));
+  assert.deepEqual(result.changedSinceSnapshot, ["src/cache.ts", "src/extra.ts", "src/page.ts"]);
+  assert.equal(result.suggestedVerdict, "approve");
+
+  // Preparing again captures the new state and discards every verdict: an
+  // unchanged diff was still judged next to files that changed.
+  await put("src/cache.ts", "export const ttl = 120;\n");
   const again = await prepare({ workingTree: true, repo: root });
   assert.equal(runDirOf(again), dir, "same HEAD, same run directory");
+  assert.match(again, /review input changed since the earlier pass \(changes\)/);
+  assert.match(again, /discarded: 2 earlier verdict/);
+  assert.doesNotMatch(again, /carried over/);
+  const blocked = await finalize({ dir });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.output, /BLOCKED: 3 reviewable file\(s\) have no verdict/);
+});
+
+test("working tree: --keep-unchanged keeps verdicts whose own diff is unchanged, with a warning", async (t) => {
+  const { root, put } = await fixture(t);
+  await put("src/page.ts", "export const size = 20;\nexport const first = 1;\n");
+  await put("src/cache.ts", "export const ttl = 120;\n");
+  const dir = runDirOf(await prepare({ workingTree: true, repo: root }));
+  await noteBatch({ dir, batch: 1, allClean: true, exceptions: new Map() });
+
+  await put("src/page.ts", "export const size = 20;\nexport const first = 1;\nexport const last = -1;\n");
+  await put("src/extra.ts", "export const extra = true;\n");
+  const again = await prepare({ workingTree: true, repo: root, keepUnchanged: true });
+  assert.match(again, /WARNING: the review input changed since the earlier pass \(changes\); --keep-unchanged/);
   assert.match(again, /carried over: 1 verdict/);
   assert.match(again, /discarded: 1 earlier verdict/);
   const blocked = await finalize({ dir });
@@ -112,6 +149,56 @@ test("working tree: edits after prepare block finalize instead of riding on old 
   assert.match(blocked.output, /BLOCKED: 2 reviewable file\(s\) have no verdict/);
   assert.match(blocked.output, /src\/page\.ts/);
   assert.match(blocked.output, /src\/extra\.ts/);
+});
+
+test("prepare resumes an unchanged review input in full", async (t) => {
+  const { root, put } = await fixture(t);
+  await put("src/page.ts", "export const size = 20;\nexport const first = 1;\n");
+  await put("src/cache.ts", "export const ttl = 120;\n");
+  const dir = runDirOf(await prepare({ workingTree: true, repo: root }));
+  await noteBatch({ dir, batch: 1, allClean: true, exceptions: new Map() });
+
+  const again = await prepare({ workingTree: true, repo: root });
+  assert.match(again, /carried over: 2 verdict/);
+  assert.doesNotMatch(again, /discarded|review input changed/);
+  assert.equal((await finalize({ dir })).ok, true);
+});
+
+test("a different depth, intent or legacy run discards verdicts and checked claims", async (t) => {
+  const { root, put } = await fixture(t);
+  await put("src/page.ts", "export const size = 20;\nexport const first = 1;\n");
+  const spec = join(root, "..", `${root.slice(root.lastIndexOf("/") + 1)}-intent.md`);
+  t.after(() => rm(spec, { force: true }));
+  await writeFile(spec, "- The default page size is 20.\n", "utf8");
+
+  const dir = runDirOf(await prepare({ workingTree: true, repo: root, intentFile: spec }));
+  const record = async () => {
+    await noteBatch({ dir, batch: 1, allClean: true, exceptions: new Map() });
+    await writeFile(join(dir, "claims.json"), JSON.stringify({ claims: [], none: { reason: "test" } }), "utf8");
+  };
+  await record();
+
+  const deeper = await prepare({ workingTree: true, repo: root, intentFile: spec, depth: "deep" });
+  assert.match(deeper, /review input changed since the earlier pass \(depth\)/);
+  assert.match(deeper, /discarded: 1 earlier verdict/);
+  assert.match(deeper, /discarded: 1 checked claim record/);
+  await record();
+
+  // The intent changes; --keep-unchanged keeps the file verdict, never the claims.
+  await writeFile(spec, "- The default page size is 25.\n", "utf8");
+  const reworded = await prepare({ workingTree: true, repo: root, intentFile: spec, depth: "deep", keepUnchanged: true });
+  assert.match(reworded, /\(intent\); --keep-unchanged/);
+  assert.match(reworded, /carried over: 1 verdict/);
+  assert.match(reworded, /discarded: 1 checked claim record/);
+  await record();
+
+  // A run prepared before input identities existed cannot vouch for itself.
+  const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf8"));
+  delete meta.inputIdentity;
+  await writeFile(join(dir, "run.json"), JSON.stringify(meta), "utf8");
+  const legacy = await prepare({ workingTree: true, repo: root, intentFile: spec, depth: "deep" });
+  assert.match(legacy, /the earlier pass did not record its review input/);
+  assert.match(legacy, /discarded: 1 earlier verdict/);
 });
 
 test("branch: a moved base at the same source revision discards verdicts for changed diffs", async (t) => {
@@ -127,11 +214,18 @@ test("branch: a moved base at the same source revision discards verdicts for cha
   await noteBatch({ dir, batch: 1, allClean: true, exceptions: new Map() });
 
   // Same source revision, narrower comparison: page.ts now shows a different
-  // diff, cache.ts the same one.
+  // diff, cache.ts the same one. The review input changed, so neither stands
+  // unless asked for.
   const again = await prepare({ branch: "HEAD~1", repo: root });
   assert.equal(runDirOf(again), dir);
-  assert.match(again, /carried over: 1 verdict/);
-  assert.match(again, /discarded: 1 earlier verdict/);
+  assert.match(again, /review input changed since the earlier pass \(revisions, changes, intent\)/);
+  assert.match(again, /discarded: 2 earlier verdict/);
+
+  await prepare({ branch: "main", repo: root });
+  await noteBatch({ dir, batch: 1, allClean: true, exceptions: new Map() });
+  const kept = await prepare({ branch: "HEAD~1", repo: root, keepUnchanged: true });
+  assert.match(kept, /carried over: 1 verdict/);
+  assert.match(kept, /discarded: 1 earlier verdict/);
   const blocked = await finalize({ dir });
   assert.equal(blocked.ok, false);
   assert.match(blocked.output, /BLOCKED: 1 reviewable file\(s\) have no verdict:\n {2}src\/page\.ts/);
@@ -204,9 +298,14 @@ test("reconcileProgress keeps unchanged verdicts and moves them to their new bat
   const counts = await store.reconcileProgress(files, [
     { id: 3, label: "src", files: ["keep.ts", "changed.ts", "legacy.ts"], estTokens: 30, risk: 1, needsPlan: false, payload: "payload/b03.md" },
   ]);
-  assert.deepEqual(counts, { kept: 1, dropped: 3 });
+  assert.deepEqual(counts, { kept: 1, dropped: 3, claimsCleared: 0 });
   const remaining = await store.readVerdicts();
   assert.deepEqual(remaining.map((v) => [v.path, v.batch]), [["keep.ts", 3]]);
+
+  // A changed review input discards even the verdict whose own diff matches.
+  const changed = await store.reconcileProgress(files, [], { inputChanged: true });
+  assert.deepEqual(changed, { kept: 0, dropped: 1, claimsCleared: 0 });
+  assert.deepEqual(await store.readVerdicts(), []);
 });
 
 test("--intent-file gives a working-tree review requirements to check against", async (t) => {

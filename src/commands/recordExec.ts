@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunStore } from "../core/store.ts";
 import { isWorktree } from "../core/git.ts";
+import { matchesSnapshot } from "../core/snapshot.ts";
 import { run as gitRun } from "../util/proc.ts";
 import type { RunMeta, ValidationRecord } from "../types.ts";
 
@@ -99,7 +100,7 @@ export async function recordExec(
   if (at !== "checkout" && at !== "source") throw new Error('--at must be "checkout" or "source".');
 
   // The working tree of a working-tree review is the source itself.
-  const ownTree = at === "source" && !isWorktree(meta.sourceSHA);
+  const ownTree = at === "source" && meta.scope !== "working-tree" && !isWorktree(meta.sourceSHA);
   const cwd = ownTree ? await addSourceWorktree(meta.repoRoot, meta.sourceSHA) : meta.repoRoot;
   try {
     const checkout = await describeCheckout(cwd, meta, at);
@@ -162,9 +163,11 @@ async function describeCheckout(
     allowFailure: true,
   });
   const dirty = status.length > 0;
-  const matchesSource = isWorktree(meta.sourceSHA)
-    ? head === meta.baseSHA
-    : head === meta.sourceSHA && !dirty;
+  const matchesSource = meta.snapshot
+    ? head === meta.baseSHA && (await matchesSnapshot(cwd, meta.baseSHA, meta.snapshot))
+    : isWorktree(meta.sourceSHA)
+      ? head === meta.baseSHA
+      : head === meta.sourceSHA && !dirty;
   return { at, ...(head ? { head } : {}), dirty, matchesSource };
 }
 

@@ -80,7 +80,7 @@ test("diffs, searches and commit messages ignore terminal-oriented git configura
   assert.match(diff, /^\+BETA$/m);
 
   const { matches } = await grepAtRev(root, head, "alpha", { max: 10 });
-  assert.deepEqual(matches, [{ path: "f.txt", line: 1, text: "alpha" }]);
+  assert.deepEqual(matches, [{ path: "f.txt", line: 1, text: "alpha", indent: 0 }]);
 
   assert.deepEqual(await commitMessages(root, base, head), ["second"]);
 });

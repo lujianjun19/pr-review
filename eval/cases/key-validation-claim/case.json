@@ -1,0 +1,15 @@
+{
+  "name": "key-validation-claim",
+  "description": "The description says both read and write paths validate keys; only the read path does.",
+  "intent": "Validate store keys\n\nBoth read() and write() now reject keys that are not lowercase identifiers of at most 64 characters, so malformed keys can no longer enter the store.",
+  "defects": [
+    {
+      "id": "D1",
+      "path": "src/store.ts",
+      "evidence": "entries.set(key, value);",
+      "severity": "medium",
+      "category": "intent",
+      "description": "write() does not call checkKey(), so malformed keys still enter the store, contradicting the description."
+    }
+  ]
+}

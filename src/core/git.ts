@@ -1,9 +1,53 @@
 import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ProcError, run, runBytes } from "../util/proc.ts";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { ProcError, run as runProc, runBytes as runBytesProc } from "../util/proc.ts";
+import type { RunOptions } from "../util/proc.ts";
 import type { ChangedFile, ChangeStatus } from "../types.ts";
+
+/**
+ * Extra object directories per repository, for reading a captured snapshot.
+ *
+ * A working-tree snapshot is written into a private object directory, never
+ * into the repository's own object store. Every git call that may read the
+ * snapshot tree then needs that directory as its object store, with the
+ * repository's store as an alternate. Registering it once per repository
+ * keeps the many readers below unaware of it.
+ */
+const objectOverlays = new Map<string, Record<string, string>>();
+
+/** Absolute path of a repository's own object store. */
+export async function objectStoreOf(cwd: string): Promise<string> {
+  const common = await runProc("git", ["rev-parse", "--git-common-dir"], { cwd });
+  return join(isAbsolute(common) ? common : resolve(cwd, common), "objects");
+}
+
+/** Environment that reads `objects` first and the repository's store (and `extra`) after it. */
+export function objectEnv(objects: string, alternates: string[]): Record<string, string> {
+  return {
+    GIT_OBJECT_DIRECTORY: objects,
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates.join(delimiter),
+  };
+}
+
+/** Makes git calls in `repo` see the objects of a captured snapshot. */
+export async function useSnapshotObjects(repo: string, objects: string): Promise<void> {
+  objectOverlays.set(resolve(repo), objectEnv(objects, [await objectStoreOf(repo)]));
+}
+
+function withOverlay(opts: RunOptions): RunOptions {
+  const overlay = opts.cwd ? objectOverlays.get(resolve(opts.cwd)) : undefined;
+  return overlay ? { ...opts, env: { ...overlay, ...opts.env } } : opts;
+}
+
+function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<string> {
+  return runProc(cmd, args, withOverlay(opts));
+}
+
+function runBytes(cmd: string, args: string[], opts: RunOptions = {}): Promise<Buffer> {
+  return runBytesProc(cmd, args, withOverlay(opts));
+}
 
 /**
  * Sentinel revision standing for the uncommitted working tree.
@@ -585,7 +629,10 @@ export async function showFile(cwd: string, sha: string, path: string): Promise<
 export interface GrepMatch {
   path: string;
   line: number;
+  /** The matching line without surrounding whitespace. */
   text: string;
+  /** Characters trimmed from the start of the line, so columns stay true. */
+  indent: number;
 }
 
 export interface GrepOptions {
@@ -617,10 +664,13 @@ export function parseGrepOutput(sha: string, out: string): GrepMatch[] {
     if (second < 0) continue;
     const lineNumber = Number.parseInt(line.slice(first + 1, second), 10);
     if (!Number.isFinite(lineNumber)) continue;
+    const body = line.slice(second + 1);
+    const text = body.trim();
     matches.push({
       path: line.slice(0, first),
       line: lineNumber,
-      text: line.slice(second + 1).trim(),
+      text,
+      indent: text ? body.length - body.trimStart().length : 0,
     });
   }
   return matches;

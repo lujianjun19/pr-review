@@ -49,12 +49,20 @@ Pick the scope from what the user asked for. If both a branch and uncommitted ch
 and the request is ambiguous, ask which.
 
 For a pull request, add `--since <iteration>` when re-reviewing one you have reviewed before: only the
-changes since that iteration are then in scope. Re-running `prepare` on the same revision resumes:
-verdicts carry over only for files whose diff is unchanged, and `prepare` lists how many it discarded —
-review those files again. Add `--reset` to discard the earlier pass entirely.
+changes since that iteration are then in scope. Re-running `prepare` on the same revision resumes the
+earlier pass while the review input — the changed files, intent, rules, guidance and depth — is
+unchanged. When any of it changed, `prepare` names what changed and discards every earlier verdict and
+checked claim: a file's verdict also depends on the files it was read with. Review those files again.
+Pass `--keep-unchanged` only when the user accepts keeping verdicts whose own diff is unchanged; then
+check that the other changes do not affect those files. Add `--reset` to discard the earlier pass
+entirely, findings included.
 
-A working tree is not pinned. If you or the user edit files after `prepare`, `finalize` blocks until
-you run `prepare --working-tree` again.
+`prepare --working-tree` captures the working tree once — tracked edits, deletions and untracked files
+that `.gitignore` does not exclude — without touching the user's index or object store. Every later
+read, search and evidence check uses that capture, so edits made during the review do not change what
+it is about. An untracked file over 8 MiB is not captured and is listed as not reviewed; unresolved
+merge conflicts stop `prepare`. When files changed after the capture, `finalize` lists them: say in the
+Summary that the review describes the earlier state, or prepare again to review the current files.
 
 A branch or working-tree review has no description. When the user has requirements or acceptance
 criteria for the change, pass them with `--intent-file <requirements.md>`: the file is added to
@@ -133,12 +141,15 @@ Read more only when a candidate finding cannot be confirmed from the payload:
 
 ```
 node "<skill>/bin/prr.mjs" context --path <file> [--start <n>] [--end <n>] [--rev base]
+node "<skill>/bin/prr.mjs" context --path <file> --start <line> --column <n>
 node "<skill>/bin/prr.mjs" grep <symbol> [--path <pathspec>] [--files-only] [--rev base]
 node "<skill>/bin/prr.mjs" diff --path <changed-file>
 ```
 
 `context` returns 120 lines from `--start` by default; pass `--end` to widen it. Very long lines
-are shortened; quote evidence only from what is shown. Use `grep` — not shell `grep` or `rg` — to
+are shortened; quote evidence only from what is shown. `grep` shows a long matching line around its
+first match and gives that match's column; `--column` reads up to 4,000 characters of one line from
+a column, to see the rest of it. Use `grep` — not shell `grep` or `rg` — to
 find call sites and definitions: the repository may hold only the fetched commits with no checkout,
 so a working-tree search silently finds nothing. `--rev base` reads or searches the code as it was
 before the change — for removed callers or the old behaviour; its line numbers never anchor a

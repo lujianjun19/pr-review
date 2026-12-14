@@ -2,7 +2,8 @@
 
 // src/commands/prepare.ts
 import { readFile as readFile4 } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { existsSync as existsSync4 } from "node:fs";
+import { basename, join as join6, resolve as resolve3 } from "node:path";
 
 // src/util/proc.ts
 import { execFile } from "node:child_process";
@@ -352,7 +353,31 @@ function webUrlFor(target, prId) {
 import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
+var objectOverlays = /* @__PURE__ */ new Map();
+async function objectStoreOf(cwd) {
+  const common = await run("git", ["rev-parse", "--git-common-dir"], { cwd });
+  return join(isAbsolute(common) ? common : resolve(cwd, common), "objects");
+}
+function objectEnv(objects, alternates) {
+  return {
+    GIT_OBJECT_DIRECTORY: objects,
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates.join(delimiter)
+  };
+}
+async function useSnapshotObjects(repo, objects) {
+  objectOverlays.set(resolve(repo), objectEnv(objects, [await objectStoreOf(repo)]));
+}
+function withOverlay(opts) {
+  const overlay = opts.cwd ? objectOverlays.get(resolve(opts.cwd)) : void 0;
+  return overlay ? { ...opts, env: { ...overlay, ...opts.env } } : opts;
+}
+function run2(cmd, args, opts = {}) {
+  return run(cmd, args, withOverlay(opts));
+}
+function runBytes2(cmd, args, opts = {}) {
+  return runBytes(cmd, args, withOverlay(opts));
+}
 var WORKTREE = "WORKTREE";
 function isWorktree(rev) {
   return rev === WORKTREE;
@@ -367,25 +392,25 @@ function looksBinary(content) {
   return content.subarray(0, SNIFF_BYTES).includes(0);
 }
 async function repoRoot(cwd) {
-  return run("git", ["rev-parse", "--show-toplevel"], { cwd });
+  return run2("git", ["rev-parse", "--show-toplevel"], { cwd });
 }
 async function remoteUrl(cwd, name = "origin") {
-  return run("git", ["remote", "get-url", name], { cwd, allowFailure: true });
+  return run2("git", ["remote", "get-url", name], { cwd, allowFailure: true });
 }
 async function revParse(cwd, ref) {
-  const sha = await run("git", ["rev-parse", ref], { cwd, allowFailure: true });
+  const sha = await run2("git", ["rev-parse", ref], { cwd, allowFailure: true });
   if (!sha) throw new Error(`Cannot resolve "${ref}" in ${cwd}.`);
   return sha;
 }
 async function currentBranch(cwd) {
-  const name = await run("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+  const name = await run2("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
     cwd,
     allowFailure: true
   });
   return name === "HEAD" ? "" : name;
 }
 async function mergeBase(cwd, base, head) {
-  const sha = await run("git", ["merge-base", base, head], { cwd, allowFailure: true });
+  const sha = await run2("git", ["merge-base", base, head], { cwd, allowFailure: true });
   if (!sha) {
     throw new Error(
       `No common ancestor between "${base}" and "${head}". Fetch the base branch first, or pass a ref that exists locally.`
@@ -394,7 +419,7 @@ async function mergeBase(cwd, base, head) {
   return sha;
 }
 async function hasCommit(cwd, sha) {
-  const type = await run("git", ["cat-file", "-t", sha], { cwd, allowFailure: true });
+  const type = await run2("git", ["cat-file", "-t", sha], { cwd, allowFailure: true });
   return type === "commit";
 }
 async function fetchCommits(cwd, url, shas, authHeader) {
@@ -403,7 +428,7 @@ async function fetchCommits(cwd, url, shas, authHeader) {
     if (!await hasCommit(cwd, sha)) missing.push(sha);
   }
   if (missing.length === 0) return;
-  await run(
+  await run2(
     "git",
     [
       "-c",
@@ -431,8 +456,8 @@ var STATUS_MAP = {
 };
 async function listChanges(cwd, base, head) {
   const range2 = isWorktree(head) ? [base] : [base, head];
-  const numstatOut = await run("git", diffArgs("-M", "--numstat", "-z", ...range2), { cwd });
-  const nameStatusOut = await run("git", diffArgs("-M", "--name-status", "-z", ...range2), {
+  const numstatOut = await run2("git", diffArgs("-M", "--numstat", "-z", ...range2), { cwd });
+  const nameStatusOut = await run2("git", diffArgs("-M", "--name-status", "-z", ...range2), {
     cwd
   });
   const statusByPath = /* @__PURE__ */ new Map();
@@ -512,10 +537,10 @@ async function contentAt(cwd, rev, path) {
       return void 0;
     }
   }
-  const type = await run("git", ["cat-file", "-t", `${rev}:${path}`], { cwd, allowFailure: true });
+  const type = await run2("git", ["cat-file", "-t", `${rev}:${path}`], { cwd, allowFailure: true });
   if (type !== "blob") return void 0;
   try {
-    return await runBytes("git", ["cat-file", "blob", `${rev}:${path}`], { cwd });
+    return await runBytes2("git", ["cat-file", "blob", `${rev}:${path}`], { cwd });
   } catch {
     return Buffer.from([0]);
   }
@@ -528,7 +553,7 @@ async function sideContent(cwd, rev, path) {
       return Buffer.alloc(0);
     }
   }
-  return runBytes("git", ["cat-file", "blob", `${rev}:${path}`], { cwd, allowFailure: true });
+  return runBytes2("git", ["cat-file", "blob", `${rev}:${path}`], { cwd, allowFailure: true });
 }
 async function measureForcedBinaries(cwd, base, head, changes) {
   const out = [];
@@ -555,7 +580,7 @@ async function textNumstat(cwd, base, head, change) {
     const after = join(dir, "after");
     await writeFile(before, await sideContent(cwd, base, change.oldPath ?? change.path));
     await writeFile(after, await sideContent(cwd, head, change.path));
-    const numstat = await run("git", diffArgs("--no-index", "--text", "--numstat", "--", before, after), {
+    const numstat = await run2("git", diffArgs("--no-index", "--text", "--numstat", "--", before, after), {
       cwd,
       allowFailure: true,
       okExitCodes: [1]
@@ -567,14 +592,14 @@ async function textNumstat(cwd, base, head, change) {
   }
 }
 async function listUntracked(cwd) {
-  const out = await run("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+  const out = await run2("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
     cwd,
     allowFailure: true
   });
   const paths = splitZ(out);
   const changes = [];
   for (const path of paths) {
-    const numstat = await run(
+    const numstat = await run2(
       "git",
       diffArgs("--no-index", "--numstat", "--", "/dev/null", path),
       { cwd, allowFailure: true, okExitCodes: [1] }
@@ -595,7 +620,7 @@ async function withBaseCopy(cwd, base, path, fn) {
   const dir = await mkdtemp(join(tmpdir(), "prr-base-"));
   const copy = join(dir, "base");
   try {
-    await writeFile(copy, await runBytes("git", ["cat-file", "blob", `${base}:${path}`], { cwd }));
+    await writeFile(copy, await runBytes2("git", ["cat-file", "blob", `${base}:${path}`], { cwd }));
     return await fn(copy);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -606,7 +631,7 @@ async function recreatedNumstat(cwd, base, path) {
     cwd,
     base,
     path,
-    (copy) => run("git", diffArgs("--no-index", "--numstat", "--", copy, path), {
+    (copy) => run2("git", diffArgs("--no-index", "--numstat", "--", copy, path), {
       cwd,
       allowFailure: true,
       okExitCodes: [1]
@@ -628,7 +653,7 @@ async function recreatedDiff(cwd, base, path, context) {
     cwd,
     base,
     path,
-    (copy) => run("git", diffArgs("--no-index", "--text", `--unified=${context}`, "--", copy, path), {
+    (copy) => run2("git", diffArgs("--no-index", "--text", `--unified=${context}`, "--", copy, path), {
       cwd,
       allowFailure: true,
       okExitCodes: [1]
@@ -641,7 +666,7 @@ async function recreatedDiff(cwd, base, path, context) {
   );
 }
 async function isUntracked(cwd, path) {
-  const out = await run("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", path], {
+  const out = await run2("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", path], {
     cwd,
     allowFailure: true
   });
@@ -649,7 +674,7 @@ async function isUntracked(cwd, path) {
 }
 async function fileDiff(cwd, base, head, path, context = 3) {
   if (isWorktree(head)) {
-    const tracked = await run(
+    const tracked = await run2(
       "git",
       diffArgs("-M", "--text", `--unified=${context}`, base, "--", path),
       { cwd, allowFailure: true }
@@ -660,13 +685,13 @@ async function fileDiff(cwd, base, head, path, context = 3) {
       }
       return tracked;
     }
-    return run(
+    return run2(
       "git",
       diffArgs("--no-index", "--text", `--unified=${context}`, "--", "/dev/null", path),
       { cwd, allowFailure: true, okExitCodes: [1] }
     );
   }
-  return run(
+  return run2(
     "git",
     diffArgs("-M", "--text", `--unified=${context}`, base, head, "--", path),
     { cwd, allowFailure: true }
@@ -702,7 +727,7 @@ async function pathKind(cwd, rev, path) {
       return "missing";
     }
   }
-  const type = await run("git", ["cat-file", "-t", `${rev}:${path}`], { cwd, allowFailure: true });
+  const type = await run2("git", ["cat-file", "-t", `${rev}:${path}`], { cwd, allowFailure: true });
   return type === "tree" ? "directory" : type === "blob" ? "file" : "missing";
 }
 async function showFile(cwd, sha, path) {
@@ -713,7 +738,7 @@ async function showFile(cwd, sha, path) {
       return "";
     }
   }
-  return run("git", [...PLAIN, "show", "--no-textconv", `${sha}:${path}`], { cwd, allowFailure: true });
+  return run2("git", [...PLAIN, "show", "--no-textconv", `${sha}:${path}`], { cwd, allowFailure: true });
 }
 function parseGrepOutput(sha, out) {
   if (!out) return [];
@@ -728,10 +753,13 @@ function parseGrepOutput(sha, out) {
     if (second < 0) continue;
     const lineNumber = Number.parseInt(line.slice(first + 1, second), 10);
     if (!Number.isFinite(lineNumber)) continue;
+    const body = line.slice(second + 1);
+    const text = body.trim();
     matches.push({
       path: line.slice(0, first),
       line: lineNumber,
-      text: line.slice(second + 1).trim()
+      text,
+      indent: text ? body.length - body.trimStart().length : 0
     });
   }
   return matches;
@@ -768,10 +796,10 @@ function withoutTreeAttributes(cwd) {
   let probe = attributeFree.get(cwd);
   if (!probe) {
     probe = (async () => {
-      const empty = await run("git", ["hash-object", "-t", "tree", "/dev/null"], { cwd, allowFailure: true });
+      const empty = await run2("git", ["hash-object", "-t", "tree", "/dev/null"], { cwd, allowFailure: true });
       if (!empty) return [];
       const option = `--attr-source=${empty}`;
-      const ok = await run("git", [option, "rev-parse", "--git-dir"], { cwd, allowFailure: true });
+      const ok = await run2("git", [option, "rev-parse", "--git-dir"], { cwd, allowFailure: true });
       return ok ? [option] : [];
     })();
     attributeFree.set(cwd, probe);
@@ -795,7 +823,7 @@ async function runGrep(cwd, sha, pattern, opts, mode) {
   if (!isWorktree(sha)) args.push(sha);
   if (opts.pathspec && opts.pathspec.length > 0) args.push("--", ...opts.pathspec);
   try {
-    return { out: await run("git", args, { cwd, okExitCodes: [1] }), sniff };
+    return { out: await run2("git", args, { cwd, okExitCodes: [1] }), sniff };
   } catch (err) {
     const detail = err instanceof ProcError && err.stderr ? err.stderr.split("\n")[0] : err.message;
     throw new Error(
@@ -804,14 +832,14 @@ async function runGrep(cwd, sha, pattern, opts, mode) {
   }
 }
 async function listTree(cwd, rev) {
-  const out = await run("git", ["ls-tree", "-r", "--name-only", "-z", rev], {
+  const out = await run2("git", ["ls-tree", "-r", "--name-only", "-z", rev], {
     cwd,
     allowFailure: true
   });
   return splitZ(out);
 }
 async function commitMessages(cwd, base, head, max = 30) {
-  const out = await run(
+  const out = await run2(
     "git",
     // --no-show-signature: log.showSignature prints the signature check on
     // stdout, which would otherwise become part of the stated intent.
@@ -2206,7 +2234,7 @@ function cacheRoot() {
   return join4(xdg || join4(homedir2(), ".cache"), "pr-review");
 }
 function runDirFor(meta) {
-  const revision = meta.sourceSHA === "WORKTREE" ? meta.targetSHA : meta.sourceSHA;
+  const revision = meta.scope === "working-tree" || meta.sourceSHA === "WORKTREE" ? meta.targetSHA : meta.sourceSHA;
   const subject = meta.scope === "ado-pr" ? `${meta.org}-${meta.repo}-pr${meta.prId}` : `${meta.repo}-${meta.scope}`;
   const slug = `${subject}-${revision.slice(0, 12)}`.replace(/[^\w.-]/g, "_");
   return join4(cacheRoot(), slug);
@@ -2292,8 +2320,23 @@ var RunStore = class _RunStore {
   path(...parts) {
     return join4(this.dir, ...parts);
   }
-  meta() {
-    return readJson(this.path("run.json"), void 0);
+  /**
+   * Reads run.json.
+   *
+   * A working-tree review reads its snapshot, whose objects live outside the
+   * repository, so every command on such a run makes them visible here.
+   */
+  async meta() {
+    const meta = await readJson(this.path("run.json"), void 0);
+    if (meta?.snapshot) {
+      if (!existsSync2(meta.snapshot.objects)) {
+        throw new Error(
+          "The working-tree snapshot of this run is missing; re-run `prr prepare --working-tree`."
+        );
+      }
+      await useSnapshotObjects(meta.repoRoot, meta.snapshot.objects);
+    }
+    return meta;
   }
   writePullRequest(value) {
     return writeJson(this.path("pr.json"), value);
@@ -2378,18 +2421,29 @@ var RunStore = class _RunStore {
     return writeJson(this.path("claims.json"), ledger);
   }
   /**
-   * Keeps recorded verdicts only where they still describe the prepared diff.
+   * Keeps recorded verdicts only where they still describe the prepared review.
    *
    * Re-running `prepare` on the same run directory is normally a resume, but
    * the run is keyed by the source revision alone: the base can move, the scope
-   * can narrow with --since, and a working tree changes without any revision
-   * changing at all. A verdict carries over only when its file is still
-   * reviewable and its diff identity is unchanged; anything else must be read
-   * again. Findings are kept: finalize re-verifies them against the revision.
+   * can narrow with --since, a working tree changes without any revision
+   * changing at all, and the intent, rules, guidance or depth can differ. A
+   * file's verdict vouches for more than its own diff, so when the review input
+   * changed (`inputChanged`) every verdict is discarded. `keepUnchanged` asks to
+   * keep verdicts whose own diff is unchanged anyway. Either way, a verdict
+   * carries over only when its file is still reviewable and its diff identity
+   * is unchanged. Findings are kept: finalize re-verifies them against the
+   * revision. Checked claims are cleared with `resetClaims`.
    */
-  async reconcileProgress(files, batches) {
+  async reconcileProgress(files, batches, opts = {}) {
+    let claimsCleared = 0;
+    if (opts.resetClaims) {
+      const ledger = await this.readClaims();
+      claimsCleared = ledger.claims.length + (ledger.none !== void 0 ? 1 : 0);
+      if (claimsCleared > 0) await this.writeClaims({ claims: [] });
+    }
     const verdicts = await this.readVerdicts();
-    if (verdicts.length === 0) return { kept: 0, dropped: 0 };
+    if (verdicts.length === 0) return { kept: 0, dropped: 0, claimsCleared };
+    const discardAll = opts.inputChanged === true && opts.keepUnchanged !== true;
     const byPath = new Map(files.map((f) => [f.path, f]));
     const batchOf = new Map(batches.flatMap((b) => b.files.map((path) => [path, b.id])));
     const keptPaths = /* @__PURE__ */ new Set();
@@ -2398,7 +2452,7 @@ var RunStore = class _RunStore {
     for (const verdict of verdicts) {
       allPaths.add(verdict.path);
       const file = byPath.get(verdict.path);
-      if (file?.decision !== "review" || file.diffHash === void 0 || verdict.diffHash !== file.diffHash) {
+      if (discardAll || file?.decision !== "review" || file.diffHash === void 0 || verdict.diffHash !== file.diffHash) {
         continue;
       }
       keptPaths.add(verdict.path);
@@ -2407,7 +2461,7 @@ var RunStore = class _RunStore {
     const lines = kept.map((v) => JSON.stringify(v)).join("\n");
     await writeFile2(this.path("verdicts.jsonl"), kept.length ? `${lines}
 ` : "", "utf8");
-    return { kept: keptPaths.size, dropped: allPaths.size - keptPaths.size };
+    return { kept: keptPaths.size, dropped: allPaths.size - keptPaths.size, claimsCleared };
   }
   /**
    * Clears recorded progress while keeping the pinned evidence.
@@ -2422,6 +2476,112 @@ var RunStore = class _RunStore {
     await writeJson(this.path("claims.json"), { claims: [] });
   }
 };
+
+// src/core/snapshot.ts
+import { copyFile, lstat, mkdir as mkdir2, mkdtemp as mkdtemp2, rm as rm2, stat as stat2, utimes } from "node:fs/promises";
+import { existsSync as existsSync3 } from "node:fs";
+import { tmpdir as tmpdir2 } from "node:os";
+import { isAbsolute as isAbsolute2, join as join5, resolve as resolve2 } from "node:path";
+var SNAPSHOT_FILE_LIMIT = 8 * 1024 * 1024;
+function splitZ2(out) {
+  return out.split("\0").filter((part) => part.length > 0);
+}
+async function gitPath(repo, name) {
+  const path = await run("git", ["rev-parse", "--git-path", name], { cwd: repo });
+  return isAbsolute2(path) ? path : resolve2(repo, path);
+}
+async function captureWorktree(repo, head, objects, opts = {}) {
+  const unmerged = await run("git", ["ls-files", "-u", "-z"], { cwd: repo });
+  if (unmerged) {
+    throw new Error(
+      "Cannot capture the working tree: it has unresolved merge conflicts. Resolve them first; nothing was reviewed."
+    );
+  }
+  const limit = opts.limit ?? SNAPSHOT_FILE_LIMIT;
+  const omitted = [];
+  const untracked = splitZ2(
+    await run("git", ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"], {
+      cwd: repo
+    })
+  );
+  for (const path of untracked) {
+    try {
+      if ((await lstat(join5(repo, path))).size > limit) omitted.push(path);
+    } catch {
+    }
+  }
+  const repoObjects = await objectStoreOf(repo);
+  await rm2(objects, { recursive: true, force: true });
+  await mkdir2(objects, { recursive: true });
+  const scratch = await mkdtemp2(join5(tmpdir2(), "prr-snapshot-"));
+  try {
+    const index = join5(scratch, "index");
+    const env = { GIT_INDEX_FILE: index, ...objectEnv(objects, [repoObjects]) };
+    const userIndex = await gitPath(repo, "index");
+    const split = await run("git", ["config", "--bool", "core.splitIndex"], { cwd: repo, allowFailure: true });
+    if (existsSync3(userIndex) && split !== "true") {
+      await copyFile(userIndex, index);
+      const { atime, mtime } = await stat2(userIndex);
+      await utimes(index, atime, mtime);
+    } else {
+      const sparse = await run("git", ["ls-files", "-t", "-z"], { cwd: repo });
+      if (splitZ2(sparse).some((entry) => entry.startsWith("S "))) {
+        throw new Error(
+          "Cannot capture the working tree: it is a sparse checkout with a split index. Nothing was reviewed."
+        );
+      }
+      await run("git", ["read-tree", head], { cwd: repo, env });
+    }
+    const exclude = omitted.map((path) => `:(exclude,literal)${path}`);
+    await run(
+      "git",
+      ["-c", "advice.addEmbeddedRepo=false", "add", "-A", "--", ".", ...exclude],
+      { cwd: repo, env }
+    );
+    const tree = await run("git", ["write-tree"], { cwd: repo, env });
+    return { tree, omitted };
+  } catch (err) {
+    if (err instanceof ProcError) {
+      throw new Error(
+        `Cannot capture the working tree: ${err.stderr.split("\n")[0] || err.message}. Nothing was reviewed.`
+      );
+    }
+    throw err;
+  } finally {
+    await rm2(scratch, { recursive: true, force: true });
+  }
+}
+async function snapshotDrift(repo, base, snapshot, files) {
+  const scratch = await mkdtemp2(join5(tmpdir2(), "prr-drift-"));
+  try {
+    const objects = join5(scratch, "objects");
+    const live = await captureWorktree(repo, base, objects, { limit: Number.MAX_SAFE_INTEGER });
+    const env = objectEnv(objects, [await objectStoreOf(repo), snapshot.objects]);
+    const names = (a, b) => run(
+      "git",
+      ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--no-renames", a, b],
+      { cwd: repo, env }
+    ).then(splitZ2);
+    const moved = new Set(await names(snapshot.tree, live.tree));
+    const nowChanged = new Set(await names(base, live.tree));
+    const prepared = new Set(files.flatMap((f) => f.oldPath ? [f.path, f.oldPath] : [f.path]));
+    const omitted = new Set(snapshot.omitted);
+    const drift = { added: [], removed: [], changed: [] };
+    for (const path of [...moved].sort()) {
+      if (omitted.has(path)) continue;
+      if (!prepared.has(path)) drift.added.push(path);
+      else if (!nowChanged.has(path)) drift.removed.push(path);
+      else drift.changed.push(path);
+    }
+    return drift;
+  } finally {
+    await rm2(scratch, { recursive: true, force: true });
+  }
+}
+async function matchesSnapshot(repo, base, snapshot) {
+  const drift = await snapshotDrift(repo, base, snapshot, []);
+  return drift.added.length + drift.removed.length + drift.changed.length === 0;
+}
 
 // src/core/intent.ts
 var DESCRIPTION_CAP = 4e3;
@@ -2634,6 +2794,66 @@ function describeCategories(files) {
   return categories.length > 0 ? categories.join("/") : "no";
 }
 
+// src/core/inputIdentity.ts
+import { createHash as createHash4 } from "node:crypto";
+var INPUT_PARTS = ["revisions", "changes", "rules", "guidance", "intent", "depth"];
+function hashFields(fields) {
+  const hash = createHash4("sha256");
+  for (const field of fields) {
+    const bytes = Buffer.from(field, "utf8");
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64BE(BigInt(bytes.length));
+    hash.update(length);
+    hash.update(bytes);
+  }
+  return hash.digest("hex");
+}
+function computeInputIdentity(input) {
+  const files = [...input.files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  const changes = files.flatMap((f) => [
+    f.path,
+    f.oldPath ?? "",
+    f.status,
+    f.decision,
+    f.reason,
+    // Files without a diff identity (not reviewed) still count by their size.
+    f.diffHash ?? `${f.adds}+${f.dels}-${f.binary ? "binary" : "text"}`
+  ]);
+  const rules = JSON.stringify({
+    entries: input.rules.entries,
+    exclude: input.rules.exclude,
+    alwaysHuman: input.rules.alwaysHuman,
+    riskPaths: input.rules.riskPaths,
+    maxLowFindings: input.rules.maxLowFindings ?? null
+  });
+  const guidance = [...input.guidance].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0).flatMap((g) => [g.path, g.content]);
+  const parts = {
+    // A working tree's snapshot changes with its content, which "changes"
+    // already names; only HEAD identifies its revision.
+    revisions: hashFields([
+      input.scope,
+      input.baseSHA,
+      input.scope === "working-tree" ? "" : input.sourceSHA,
+      String(input.compareTo ?? "")
+    ]),
+    changes: hashFields(changes),
+    rules: hashFields([rules]),
+    guidance: hashFields(guidance),
+    intent: hashFields([input.intent ?? ""]),
+    depth: hashFields([input.depth])
+  };
+  return {
+    version: 1,
+    digest: hashFields(INPUT_PARTS.flatMap((part) => [part, parts[part]])),
+    parts
+  };
+}
+function changedInputParts(previous, current) {
+  if (!previous || previous.version !== current.version || !previous.parts) return "unknown";
+  if (previous.digest === current.digest) return [];
+  return INPUT_PARTS.filter((part) => previous.parts[part] !== current.parts[part]);
+}
+
 // src/version.ts
 var TOOL_VERSION = "0.4.0";
 
@@ -2641,7 +2861,7 @@ var TOOL_VERSION = "0.4.0";
 var DEPTHS = ["quick", "standard", "deep"];
 var MAX_WORK_ITEMS = 10;
 async function readRequirements(file) {
-  const path = resolve(process.cwd(), file);
+  const path = resolve3(process.cwd(), file);
   let text;
   try {
     text = (await readFile4(path, "utf8")).replace(/^\uFEFF/, "").trim();
@@ -2870,12 +3090,39 @@ async function prepare(args) {
       requirements: await readRequirements(args.intentFile)
     };
   }
+  let snapshot;
+  if (scope.meta.scope === "working-tree") {
+    const objects = join6(runDirFor(scope.meta), "snapshot", "objects");
+    const captured = await captureWorktree(root, scope.meta.baseSHA, objects);
+    await useSnapshotObjects(root, objects);
+    snapshot = {
+      tree: captured.tree,
+      objects,
+      capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      omitted: captured.omitted
+    };
+    scope.meta.sourceSHA = captured.tree;
+  }
   const rules = await loadRules(root, args.rule, { rev: scope.meta.baseSHA });
   let changes = await listChanges(root, scope.meta.baseSHA, scope.meta.sourceSHA);
   if (args.since !== void 0 && scope.iterationPaths) {
     changes = changes.filter((c) => scope.iterationPaths.has(c.path));
   }
   let files = triage(changes, scope.trackingIds, { maxFileTokens: 6e4, rules });
+  for (const path of snapshot?.omitted ?? []) {
+    files.push({
+      path,
+      status: "add",
+      adds: 0,
+      dels: 0,
+      binary: false,
+      category: "unknown",
+      decision: "skip",
+      reason: "not-captured-size-limit",
+      risk: 0,
+      tokens: 0
+    });
+  }
   const generated = files.filter((file) => file.category === "generated");
   if (generated.length > 1) {
     const contentPairs = await Promise.all(
@@ -2923,7 +3170,22 @@ async function prepare(args) {
     }
   );
   const riskTier = computeRiskTier(files, rules.alwaysHuman);
+  const intentDoc = scope.intent ? renderIntent(scope.intent) : void 0;
+  const inputIdentity = computeInputIdentity({
+    scope: scope.meta.scope,
+    baseSHA: scope.meta.baseSHA,
+    sourceSHA: scope.meta.sourceSHA,
+    ...scope.meta.compareTo !== void 0 ? { compareTo: scope.meta.compareTo } : {},
+    files,
+    rules,
+    guidance: guidanceRefs.map((ref) => ({ path: ref.path, content: guidanceContents.get(ref.path) ?? "" })),
+    ...intentDoc ? { intent: intentDoc } : {},
+    depth
+  });
   const runDir = runDirFor(scope.meta);
+  const previous = await readPreviousMeta(runDir);
+  const inputChanges = previous ? changedInputParts(previous.inputIdentity, inputIdentity) : [];
+  const inputChanged = inputChanges === "unknown" || inputChanges.length > 0;
   const meta = {
     ...scope.meta,
     runDir,
@@ -2932,11 +3194,20 @@ async function prepare(args) {
     ...rules.sources.length > 0 ? { ruleSources: rules.sources } : {},
     ...rules.maxLowFindings !== void 0 ? { limits: { maxLowFindings: rules.maxLowFindings } } : {},
     ...guidanceRefs.length > 0 ? { guidanceFiles: guidanceRefs.map((ref) => ref.path) } : {},
-    ...scope.intent && hasAuthoredClaims(scope.intent) ? { intentClaims: true } : {}
+    ...scope.intent && hasAuthoredClaims(scope.intent) ? { intentClaims: true } : {},
+    inputIdentity,
+    ...snapshot ? { snapshot } : {}
   };
   const store = await RunStore.create(meta);
   if (args.reset) await store.resetProgress();
-  const carried = await store.reconcileProgress(files, batches);
+  const keepUnchanged = args.keepUnchanged === true;
+  const reconciled = await store.reconcileProgress(files, batches, {
+    inputChanged,
+    keepUnchanged,
+    // Claims quote the intent and are settled against the whole change.
+    resetClaims: inputChanges === "unknown" || inputChanges.length > 0 && (!keepUnchanged || inputChanges.includes("intent"))
+  });
+  const carried = { ...reconciled, inputChanges, keepUnchanged };
   if (scope.pullRequest) await store.writePullRequest(scope.pullRequest);
   if (scope.policies) await store.writePolicies(scope.policies);
   if (scope.builds) await store.writeBuilds(scope.builds);
@@ -2944,7 +3215,6 @@ async function prepare(args) {
   await store.writeFiles(files);
   await store.writeBatches(batches);
   await store.writePriorFindings(priorFindings);
-  const intentDoc = scope.intent ? renderIntent(scope.intent) : void 0;
   if (intentDoc) await store.writeText("intent.md", intentDoc);
   if (guidanceRefs.length > 0) {
     await store.writeText("guidance.md", renderGuidance(guidanceRefs, guidanceContents));
@@ -3012,8 +3282,18 @@ function formatSummary(input) {
   } else {
     lines.push(`${meta.scope} \xB7 ${meta.title}`);
     lines.push(
-      `source ${meta.sourceSHA.slice(0, 10)} \xB7 base ${meta.baseSHA.slice(0, 10)} \xB7 ${meta.repoRoot}`
+      `${meta.snapshot ? "snapshot" : "source"} ${meta.sourceSHA.slice(0, 10)} \xB7 base ${meta.baseSHA.slice(0, 10)} \xB7 ` + meta.repoRoot
     );
+    if (meta.snapshot) {
+      lines.push(
+        "  the working tree was captured now; this review reads that capture, and edits made after it are not part of it"
+      );
+      if (meta.snapshot.omitted.length > 0) {
+        lines.push(
+          `  not captured (untracked, over ${SNAPSHOT_FILE_LIMIT / 1024 / 1024} MiB): ` + meta.snapshot.omitted.slice(0, 5).join(", ") + (meta.snapshot.omitted.length > 5 ? `, \u2026 ${meta.snapshot.omitted.length - 5} more` : "")
+        );
+      }
+    }
   }
   lines.push(
     `files ${files.length}: review ${counts.review}, stat-only ${counts["stat-only"]}, skipped ${counts.skip}` + (meta.scope === "ado-pr" ? ` \xB7 existing threads ${threadCount}` : "")
@@ -3085,6 +3365,14 @@ function formatSummary(input) {
   }
   lines.push("");
   lines.push(`run dir: ${meta.runDir}`);
+  const earlier = carried.kept + carried.dropped + carried.claimsCleared > 0;
+  const changed = carried.inputChanges;
+  if (earlier && (changed === "unknown" || changed.length > 0)) {
+    const what = changed === "unknown" ? "the earlier pass did not record its review input" : `the review input changed since the earlier pass (${changed.join(", ")})`;
+    lines.push(
+      carried.keepUnchanged ? `WARNING: ${what}; --keep-unchanged kept verdicts whose own diff is unchanged. Check that the other changes do not affect those files.` : `${what}: earlier verdicts no longer apply, so review every file again (--keep-unchanged keeps verdicts whose own diff is unchanged)`
+    );
+  }
   if (carried.kept > 0) {
     lines.push(
       `carried over: ${carried.kept} verdict(s) from an earlier pass whose diff is unchanged (re-run with --reset to start clean)`
@@ -3092,16 +3380,28 @@ function formatSummary(input) {
   }
   if (carried.dropped > 0) {
     lines.push(
-      `discarded: ${carried.dropped} earlier verdict(s) whose file changed or left the review scope; review those files again`
+      `discarded: ${carried.dropped} earlier verdict(s); review those files again`
     );
+  }
+  if (carried.claimsCleared > 0) {
+    lines.push(`discarded: ${carried.claimsCleared} checked claim record(s); check the description again`);
   }
   lines.push(`next: read ${meta.runDir}/payload/b01.md`);
   return lines.join("\n");
 }
+async function readPreviousMeta(runDir) {
+  const path = join6(runDir, "run.json");
+  if (!existsSync4(path)) return void 0;
+  try {
+    return JSON.parse(await readFile4(path, "utf8"));
+  } catch {
+    return {};
+  }
+}
 
 // src/commands/note.ts
 import { readFile as readFile5 } from "node:fs/promises";
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 
 // src/core/protectedSubjects.ts
 var PROTECTED_SUBJECTS = [
@@ -3171,7 +3471,7 @@ function fail(message) {
 }
 function fingerprint(path, evidence, problem) {
   const normalized = `${path}|${evidence.replace(/\s+/g, " ").trim()}|${problem.replace(/\s+/g, " ").trim().slice(0, 120)}`;
-  return createHash4("sha1").update(normalized).digest("hex").slice(0, 12);
+  return createHash5("sha1").update(normalized).digest("hex").slice(0, 12);
 }
 function validateVerification(raw, where) {
   if (raw === void 0) return void 0;
@@ -3915,7 +4215,18 @@ async function finalize(args) {
     );
   }
   let ok = true;
-  if (meta.scope === "working-tree") {
+  let changedSinceSnapshot;
+  if (meta.scope === "working-tree" && meta.snapshot) {
+    const drift = await snapshotDrift(meta.repoRoot, meta.baseSHA, meta.snapshot, files);
+    changedSinceSnapshot = [...drift.changed, ...drift.added, ...drift.removed].sort();
+    if (changedSinceSnapshot.length > 0) {
+      lines.push(
+        `NOTE: ${changedSinceSnapshot.length} file(s) changed after the snapshot of ${meta.snapshot.capturedAt}; this review describes the snapshot. Say so in the Summary, or re-run \`prr prepare --working-tree\` to review the current files:`
+      );
+      lines.push(...changedSinceSnapshot.slice(0, 20).map((p) => `  ${p}`));
+      if (changedSinceSnapshot.length > 20) lines.push(`  ... and ${changedSinceSnapshot.length - 20} more`);
+    }
+  } else if (meta.scope === "working-tree") {
     const drift = await worktreeDrift(meta.repoRoot, meta.baseSHA, files);
     const moved = [
       ...drift.changed.map((p) => `  changed since prepare: ${p}`),
@@ -3966,15 +4277,18 @@ async function finalize(args) {
       ...unsupportedClaims.slice(0, 10).map((claim) => `  ${claim.status} (finding ${claim.finding}): ${claim.quote.slice(0, 100)}`)
     );
   }
-  const result = buildResult(
-    meta,
-    verified,
-    ok,
-    covered,
-    reviewablePaths.length,
-    ledger,
-    files.length - reviewablePaths.length
-  );
+  const result = {
+    ...buildResult(
+      meta,
+      verified,
+      ok,
+      covered,
+      reviewablePaths.length,
+      ledger,
+      files.length - reviewablePaths.length
+    ),
+    ...changedSinceSnapshot && changedSinceSnapshot.length > 0 ? { changedSinceSnapshot } : {}
+  };
   await store.writeResult(result);
   lines.push(
     `result: ${result.suggestedVerdict} \xB7 blocking ${result.blocking}` + (meta.riskTier ? ` \xB7 risk tier ${meta.riskTier.tier}` : "") + " (result.json)"
@@ -4114,8 +4428,8 @@ ${notes.join("\n")}` : ""}`;
 
 // src/commands/post.ts
 import { readFile as readFile6, writeFile as writeFile3 } from "node:fs/promises";
-import { existsSync as existsSync3 } from "node:fs";
-import { createHash as createHash5 } from "node:crypto";
+import { existsSync as existsSync5 } from "node:fs";
+import { createHash as createHash6 } from "node:crypto";
 var SEVERITY_LABEL2 = {
   critical: "\u{1F534} **Critical**",
   high: "\u{1F7E0} **High**",
@@ -4188,7 +4502,7 @@ async function postWithStatus(args) {
   const files = await store.readFiles();
   const threshold = SEVERITY_RANK[args.minSeverity ?? "high"];
   const ledgerPath = store.path("posted.json");
-  const ledger = existsSync3(ledgerPath) ? JSON.parse(await readFile6(ledgerPath, "utf8")) : {};
+  const ledger = existsSync5(ledgerPath) ? JSON.parse(await readFile6(ledgerPath, "utf8")) : {};
   const saveLedger = () => writeFile3(ledgerPath, `${JSON.stringify(ledger, null, 2)}
 `, "utf8");
   if (args.retract && args.retract.length > 0) {
@@ -4339,7 +4653,7 @@ async function postWithStatus(args) {
 async function checkFreshness(client, prId, meta) {
   let last = { state: "unverified", detail: "the check did not run" };
   for (let attempt = 0; attempt < FRESHNESS_ATTEMPTS; attempt++) {
-    if (attempt > 0) await new Promise((resolve4) => setTimeout(resolve4, FRESHNESS_RETRY_MS * attempt));
+    if (attempt > 0) await new Promise((resolve6) => setTimeout(resolve6, FRESHNESS_RETRY_MS * attempt));
     last = await checkFreshnessOnce(client, prId, meta);
     if (!last.transient) return last;
   }
@@ -4502,7 +4816,7 @@ async function updateSummary(ctx) {
   return `summary correction appended to thread ${threadId} (content ${contentHash2})`;
 }
 function summaryHash(content) {
-  return createHash5("sha256").update(content).digest("hex").slice(0, 16);
+  return createHash6("sha256").update(content).digest("hex").slice(0, 16);
 }
 async function summaryContent(path, store) {
   const text = (await readFile6(path, "utf8")).trimEnd();
@@ -4607,9 +4921,9 @@ function resolutionComment(resolution, meta) {
 
 // src/commands/recordExec.ts
 import { spawn } from "node:child_process";
-import { mkdtemp as mkdtemp2, rm as rm2 } from "node:fs/promises";
-import { tmpdir as tmpdir2 } from "node:os";
-import { join as join5 } from "node:path";
+import { mkdtemp as mkdtemp3, rm as rm3 } from "node:fs/promises";
+import { tmpdir as tmpdir3 } from "node:os";
+import { join as join7 } from "node:path";
 var MAX_CAPTURE_CHARS = 16e3;
 var SECRET_ENV_KEYS = [
   "AZURE_DEVOPS_EXT_PAT",
@@ -4658,13 +4972,13 @@ async function recordExec(args) {
   const meta = await store.meta();
   const at = args.at ?? "checkout";
   if (at !== "checkout" && at !== "source") throw new Error('--at must be "checkout" or "source".');
-  const ownTree = at === "source" && !isWorktree(meta.sourceSHA);
+  const ownTree = at === "source" && meta.scope !== "working-tree" && !isWorktree(meta.sourceSHA);
   const cwd = ownTree ? await addSourceWorktree(meta.repoRoot, meta.sourceSHA) : meta.repoRoot;
   try {
     const checkout = await describeCheckout(cwd, meta, at);
     const { env, withheld } = childEnvironment(process.env);
     const started = Date.now();
-    const run2 = await runTree(args.command, cwd, env, Math.max(1, args.timeoutSeconds ?? 300) * 1e3);
+    const run3 = await runTree(args.command, cwd, env, Math.max(1, args.timeoutSeconds ?? 300) * 1e3);
     const record = {
       command: args.command.map(redact2),
       cwd: ownTree ? `(temporary worktree at ${meta.sourceSHA.slice(0, 10)})` : cwd,
@@ -4673,16 +4987,16 @@ async function recordExec(args) {
       ...withheld.length > 0 ? { withheldEnv: withheld } : {},
       startedAt: new Date(started).toISOString(),
       durationMs: Date.now() - started,
-      exitCode: run2.exitCode,
-      timedOut: run2.timedOut,
-      stdout: truncate(redact2(run2.stdout.trimEnd())),
-      stderr: truncate(redact2(run2.stderr.trimEnd()))
+      exitCode: run3.exitCode,
+      timedOut: run3.timedOut,
+      stdout: truncate(redact2(run3.stdout.trimEnd())),
+      stderr: truncate(redact2(run3.stderr.trimEnd()))
     };
     await store.appendValidation(record);
     const lines = [
       `${meta.scope === "ado-pr" ? `PR ${meta.prId}` : meta.scope} \xB7 ${meta.sourceSHA.slice(0, 10)}`,
       `validation: ${commandLabel(record.command)}`,
-      `exit ${run2.exitCode} \xB7 ${record.durationMs} ms${run2.timedOut ? " \xB7 timed out" : ""}`
+      `exit ${run3.exitCode} \xB7 ${record.durationMs} ms${run3.timedOut ? " \xB7 timed out" : ""}`
     ];
     if (!checkout.matchesSource) {
       lines.push(
@@ -4691,7 +5005,7 @@ async function recordExec(args) {
     }
     if (withheld.length > 0) lines.push(`credentials withheld from the command: ${withheld.join(", ")}`);
     lines.push(`recorded: ${store.path("validations.jsonl")}`);
-    return { output: lines.join("\n"), exitCode: run2.exitCode };
+    return { output: lines.join("\n"), exitCode: run3.exitCode };
   } finally {
     if (ownTree) await removeSourceWorktree(meta.repoRoot, cwd);
   }
@@ -4703,23 +5017,23 @@ async function describeCheckout(cwd, meta, at) {
     allowFailure: true
   });
   const dirty = status2.length > 0;
-  const matchesSource = isWorktree(meta.sourceSHA) ? head === meta.baseSHA : head === meta.sourceSHA && !dirty;
+  const matchesSource = meta.snapshot ? head === meta.baseSHA && await matchesSnapshot(cwd, meta.baseSHA, meta.snapshot) : isWorktree(meta.sourceSHA) ? head === meta.baseSHA : head === meta.sourceSHA && !dirty;
   return { at, ...head ? { head } : {}, dirty, matchesSource };
 }
 async function addSourceWorktree(repoRoot2, sha) {
-  const parent = await mkdtemp2(join5(tmpdir2(), "prr-exec-"));
-  const path = join5(parent, "source");
+  const parent = await mkdtemp3(join7(tmpdir3(), "prr-exec-"));
+  const path = join7(parent, "source");
   try {
     await run("git", ["worktree", "add", "--detach", "--quiet", path, sha], { cwd: repoRoot2 });
   } catch (err) {
-    await rm2(parent, { recursive: true, force: true });
+    await rm3(parent, { recursive: true, force: true });
     throw new Error(`Cannot create a worktree at ${sha.slice(0, 10)}: ${err.message}`);
   }
   return path;
 }
 async function removeSourceWorktree(repoRoot2, path) {
   await run("git", ["worktree", "remove", "--force", path], { cwd: repoRoot2, allowFailure: true });
-  await rm2(join5(path, ".."), { recursive: true, force: true });
+  await rm3(join7(path, ".."), { recursive: true, force: true });
   await run("git", ["worktree", "prune"], { cwd: repoRoot2, allowFailure: true });
 }
 function runTree(command, cwd, env, timeoutMs) {
@@ -4728,7 +5042,7 @@ function runTree(command, cwd, env, timeoutMs) {
   let stdout = "";
   let stderr = "";
   let timedOut = false;
-  return new Promise((resolve4) => {
+  return new Promise((resolve6) => {
     let settled = false;
     let exitCode = null;
     let drain;
@@ -4756,7 +5070,7 @@ function runTree(command, cwd, env, timeoutMs) {
       settled = true;
       clearTimeout(timer);
       if (drain) clearTimeout(drain);
-      resolve4({ exitCode: timedOut ? 124 : code, timedOut, stdout, stderr });
+      resolve6({ exitCode: timedOut ? 124 : code, timedOut, stdout, stderr });
     };
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
@@ -4791,7 +5105,7 @@ function runTree(command, cwd, env, timeoutMs) {
 
 // src/commands/eval.ts
 import { readFile as readFile8 } from "node:fs/promises";
-import { dirname, resolve as resolve3 } from "node:path";
+import { dirname, resolve as resolve5 } from "node:path";
 
 // src/eval/score.ts
 var SEVERITIES3 = ["critical", "high", "medium", "low"];
@@ -5003,6 +5317,9 @@ var MISS_LABEL = {
 function renderCase(score) {
   const lines = [
     `case ${score.name}`,
+    ...score.run ? [
+      `run: toolkit ${score.run.toolVersion} \xB7 depth ${score.run.depth}` + (score.run.label ? ` \xB7 ${score.run.label}` : "")
+    ] : [],
     `defects ${score.defects} \xB7 reported ${score.reported} \xB7 TP ${score.truePositives.length} \xB7 FP ${score.falsePositives.length} \xB7 duplicate hits ${score.duplicateHits.length} \xB7 missed ${score.missed.length}`,
     `precision ${pct(score.precision)} \xB7 recall ${pct(score.recall)} \xB7 F1 ${pct(score.f1)} \xB7 recall incl. open questions ${pct(score.recallWithOpenQuestions)}`
   ];
@@ -5038,11 +5355,11 @@ function renderAggregate(total) {
 }
 
 // src/eval/cases.ts
-import { cp, mkdir as mkdir2, readFile as readFile7, readdir as readdir2, rm as rm3 } from "node:fs/promises";
-import { existsSync as existsSync4 } from "node:fs";
-import { join as join6, resolve as resolve2, sep } from "node:path";
+import { cp, mkdir as mkdir3, readFile as readFile7, readdir as readdir2, rm as rm4 } from "node:fs/promises";
+import { existsSync as existsSync6 } from "node:fs";
+import { join as join8, resolve as resolve4, sep } from "node:path";
 async function readCase(caseDir) {
-  const path = join6(caseDir, "case.json");
+  const path = join8(caseDir, "case.json");
   const text = await readFile7(path, "utf8");
   const truth = parseTruth(text, path);
   const raw = JSON.parse(text);
@@ -5071,13 +5388,13 @@ var FIXED_IDENTITY = {
 };
 async function setupCase(caseDir, target) {
   const spec = await readCase(caseDir);
-  const base = join6(caseDir, "base");
-  const head = join6(caseDir, "head");
-  if (!existsSync4(base)) throw new Error(`${caseDir} has no base/ directory.`);
-  if (existsSync4(target) && (await readdir2(target)).length > 0) {
+  const base = join8(caseDir, "base");
+  const head = join8(caseDir, "head");
+  if (!existsSync6(base)) throw new Error(`${caseDir} has no base/ directory.`);
+  if (existsSync6(target) && (await readdir2(target)).length > 0) {
     throw new Error(`${target} is not empty; choose a new directory for the case repository.`);
   }
-  await mkdir2(target, { recursive: true });
+  await mkdir3(target, { recursive: true });
   const git = (args) => run("git", args, { cwd: target, env: FIXED_IDENTITY });
   await git(["init", "-q", "-b", "main"]);
   await git(["config", "core.autocrlf", "false"]);
@@ -5085,11 +5402,11 @@ async function setupCase(caseDir, target) {
   await git(["add", "-A"]);
   await git(["-c", "commit.gpgsign=false", "commit", "-q", "-m", `Base for ${spec.name}`]);
   await git(["checkout", "-q", "-b", "feature"]);
-  if (existsSync4(head)) await cp(head, target, { recursive: true });
+  if (existsSync6(head)) await cp(head, target, { recursive: true });
   for (const path of spec.delete ?? []) {
-    const full = resolve2(target, path);
-    if (!full.startsWith(resolve2(target) + sep)) throw new Error(`delete path escapes the case: ${path}`);
-    await rm3(full, { force: true });
+    const full = resolve4(target, path);
+    if (!full.startsWith(resolve4(target) + sep)) throw new Error(`delete path escapes the case: ${path}`);
+    await rm4(full, { force: true });
   }
   await git(["add", "-A"]);
   await git(["-c", "commit.gpgsign=false", "commit", "-q", "-m", spec.intent]);
@@ -5097,7 +5414,7 @@ async function setupCase(caseDir, target) {
 }
 
 // src/commands/eval.ts
-async function scoreOne(truthPath, dir, tolerance) {
+async function scoreOne(truthPath, dir, tolerance, label) {
   const truth = parseTruth(await readFile8(truthPath, "utf8"), truthPath);
   const store = await RunStore.open(dir);
   const meta = await store.meta();
@@ -5115,7 +5432,15 @@ async function scoreOne(truthPath, dir, tolerance) {
       return hit && hit !== "ambiguous" ? { ...f, line: hit.startLine, endLine: hit.endLine } : f;
     })
   );
-  return scoreCase(truth.name ?? truthPath, located, defects, tolerance);
+  return {
+    ...scoreCase(truth.name ?? truthPath, located, defects, tolerance),
+    run: {
+      toolVersion: meta.toolVersion,
+      depth: meta.depth ?? "standard",
+      scope: meta.scope,
+      ...label ? { label } : {}
+    }
+  };
 }
 async function evalScore(args) {
   const tolerance = args.tolerance ?? 3;
@@ -5124,7 +5449,7 @@ async function evalScore(args) {
   }
   const scores = [];
   if (args.manifest) {
-    const manifestPath = resolve3(args.manifest);
+    const manifestPath = resolve5(args.manifest);
     const raw = JSON.parse(await readFile8(manifestPath, "utf8"));
     if (!Array.isArray(raw.cases) || raw.cases.length === 0) {
       throw new Error(`${args.manifest} must hold a non-empty "cases" array of {"truth", "dir"}.`);
@@ -5135,7 +5460,12 @@ async function evalScore(args) {
       if (typeof c.truth !== "string" || typeof c.dir !== "string") {
         throw new Error(`${args.manifest}: cases[${i}] needs "truth" and "dir".`);
       }
-      scores.push(await scoreOne(resolve3(root, c.truth), resolve3(root, c.dir), tolerance));
+      if (c.label !== void 0 && typeof c.label !== "string") {
+        throw new Error(`${args.manifest}: cases[${i}].label must be a string.`);
+      }
+      scores.push(
+        await scoreOne(resolve5(root, c.truth), resolve5(root, c.dir), tolerance, c.label)
+      );
     }
   } else {
     if (!args.truth) throw new Error("`prr eval score` needs --truth <file> or --manifest <file>.");
@@ -5158,8 +5488,80 @@ async function evalSetup(caseDir, target) {
     "next:",
     `  cd ${repo}`,
     "  review it with the skill, starting from: prr prepare --branch main",
-    `  then: prr eval score --truth ${resolve3(caseDir, "case.json")}`
+    `  then: prr eval score --truth ${resolve5(caseDir, "case.json")}`
   ].join("\n");
+}
+
+// src/core/excerpt.ts
+function isHigh(code) {
+  return code >= 55296 && code <= 56319;
+}
+function isLow(code) {
+  return code >= 56320 && code <= 57343;
+}
+function safeStart(text, index) {
+  if (index > 0 && index < text.length && isLow(text.charCodeAt(index)) && isHigh(text.charCodeAt(index - 1))) {
+    return index + 1;
+  }
+  return index;
+}
+function safeEnd(text, index) {
+  if (index > 0 && index < text.length && isLow(text.charCodeAt(index)) && isHigh(text.charCodeAt(index - 1))) {
+    return index - 1;
+  }
+  return index;
+}
+var POSIX_CLASSES = {
+  alnum: "A-Za-z0-9",
+  alpha: "A-Za-z",
+  blank: " \\t",
+  digit: "0-9",
+  lower: "a-z",
+  punct: "!-\\/:-@\\[-`{-~",
+  space: " \\t\\r\\n\\v\\f",
+  upper: "A-Z",
+  xdigit: "0-9A-Fa-f"
+};
+function firstMatch(line, pattern, regex) {
+  if (!regex) {
+    const index = line.indexOf(pattern);
+    return index < 0 ? void 0 : { index, length: pattern.length };
+  }
+  let expression;
+  try {
+    const translated = pattern.replace(/\[:(\w+):\]/g, (whole, name) => POSIX_CLASSES[name] ?? whole);
+    expression = new RegExp(translated);
+  } catch {
+    return void 0;
+  }
+  const hit = expression.exec(line);
+  return hit ? { index: hit.index, length: hit[0].length } : void 0;
+}
+function excerptAround(line, width, span) {
+  if (line.length <= width) return { text: line, startColumn: 1, before: 0, after: 0 };
+  let start = 0;
+  if (span) {
+    if (span.length >= width) {
+      start = span.index;
+    } else {
+      const spare = width - span.length;
+      start = span.index - Math.floor(spare / 2);
+    }
+    start = Math.max(0, Math.min(start, line.length - width));
+  }
+  start = safeStart(line, start);
+  const end = safeEnd(line, Math.min(line.length, start + width));
+  return { text: line.slice(start, end), startColumn: start + 1, before: start, after: line.length - end };
+}
+function renderExcerpt(excerpt2) {
+  const head = excerpt2.before > 0 ? `[\u2026 ${excerpt2.before} chars] ` : "";
+  const tail = excerpt2.after > 0 ? ` [\u2026 ${excerpt2.after} chars]` : "";
+  return `${head}${excerpt2.text}${tail}`;
+}
+function sliceFromColumn(line, column, width) {
+  const start = safeStart(line, Math.min(Math.max(0, column - 1), line.length));
+  const end = safeEnd(line, Math.min(line.length, start + width));
+  return { text: line.slice(start, end), startColumn: start + 1, before: start, after: line.length - end };
 }
 
 // src/commands/inspect.ts
@@ -5167,6 +5569,8 @@ var DEFAULT_CONTEXT_LINES = 120;
 var MAX_CONTEXT_LINES = 500;
 var MAX_LINE_CHARS = 400;
 var MAX_CONTEXT_CHARS = 4e4;
+var COLUMN_READ_CHARS = 4e3;
+var GREP_EXCERPT_CHARS = 200;
 var MAX_DIFF_LINES = 1e3;
 function parseSide(value) {
   if (value === void 0 || value === "source") return "source";
@@ -5204,6 +5608,7 @@ async function readContext(args) {
     throw new Error(`${path} does not exist at ${side} ${rev.slice(0, 10)}.`);
   }
   const lines = content.split("\n");
+  if (args.column !== void 0) return readColumns(path, sideLabel(meta, side), lines, args);
   const start = Math.max(1, args.start ?? 1);
   const requestedEnd = args.end ?? start + DEFAULT_CONTEXT_LINES - 1;
   let end = Math.min(lines.length, requestedEnd, start + MAX_CONTEXT_LINES - 1);
@@ -5226,11 +5631,36 @@ async function readContext(args) {
   }
   const notes = [];
   if (end < lines.length) notes.push(`... ${lines.length - end} more line(s); continue with --start ${end + 1}`);
-  if (clipped > 0) notes.push(`(${clipped} long line(s) shortened; quote evidence from the shown part only)`);
+  if (clipped > 0) {
+    notes.push(
+      `(${clipped} long line(s) shortened; quote evidence from the shown part only, or read on with --start <line> --column ${MAX_LINE_CHARS + 1})`
+    );
+  }
   const suffix = notes.length > 0 ? `
 ${notes.join("\n")}` : "";
   return `${path} @ ${sideLabel(meta, side)} lines ${start}-${end} of ${lines.length}
 ${slice.join("\n")}${suffix}`;
+}
+function readColumns(path, at, lines, args) {
+  if (args.start === void 0) throw new Error("--column needs --start <line>: it reads one line.");
+  if (args.end !== void 0) throw new Error("--column reads one line; omit --end.");
+  const column = args.column;
+  if (!Number.isInteger(column) || column < 1) throw new Error("--column must be a positive integer.");
+  const lineNumber = args.start;
+  if (lineNumber < 1 || lineNumber > lines.length) {
+    throw new Error(`${path} has ${lines.length} line(s); --start ${lineNumber} is outside it.`);
+  }
+  const line = lines[lineNumber - 1];
+  if (column > line.length + 1) {
+    throw new Error(`line ${lineNumber} of ${path} has ${line.length} characters; --column ${column} is past its end.`);
+  }
+  const part = sliceFromColumn(line, column, COLUMN_READ_CHARS);
+  const last = part.startColumn + part.text.length - 1;
+  const header = `${path} @ ${at} line ${lineNumber} columns ${part.startColumn}-${last} of ${line.length}`;
+  const more = part.after > 0 ? `
+... ${part.after} more char(s); continue with --start ${lineNumber} --column ${last + 1}` : "";
+  return `${header}
+${String(lineNumber).padStart(5, " ")} ${part.text}${more}`;
 }
 async function searchRevision(args) {
   const store = await RunStore.open(args.dir);
@@ -5256,11 +5686,21 @@ ${files.join("\n")}`;
   }
   const { matches, truncated } = await grepAtRev(meta.repoRoot, rev, args.pattern, opts);
   if (matches.length === 0) return noMatch(args.pattern, mode, scope, at);
-  const lines = matches.map((m) => `${m.path}:${m.line}: ${m.text.slice(0, 200)}`);
+  const lines = matches.map((m) => renderMatch(m, args.pattern, args.regex === true));
   const header = `${matches.length} match(es) for ${JSON.stringify(args.pattern)} (${mode})${scope} at ${at}`;
+  const long = matches.some((m) => m.text.length > GREP_EXCERPT_CHARS);
+  const hint = long ? "\n(long lines show the part around the first match; read more with prr context --path <p> --start <line> --column <n>)" : "";
   return truncated ? `${header} (capped at ${max}; narrow with --path or --files-only)
-${lines.join("\n")}` : `${header}
-${lines.join("\n")}`;
+${lines.join("\n")}${hint}` : `${header}
+${lines.join("\n")}${hint}`;
+}
+function renderMatch(match, pattern, regex) {
+  if (match.text.length <= GREP_EXCERPT_CHARS) return `${match.path}:${match.line}: ${match.text}`;
+  const span = firstMatch(match.text, pattern, regex);
+  const excerpt2 = excerptAround(match.text, GREP_EXCERPT_CHARS, span);
+  const where = span ? `match at column ${match.indent + span.index + 1}` : "match position unknown";
+  const length = match.indent + match.text.length;
+  return `${match.path}:${match.line}: ${renderExcerpt(excerpt2)} (${where} of ${length})`;
 }
 function noMatch(pattern, mode, scope, at) {
   const hint = mode === "literal" && /[\\^$.|?*+()[\]{}]/.test(pattern) ? "; the pattern was matched literally, pass --regex to use it as a regular expression" : "";
@@ -5351,19 +5791,25 @@ Usage:
   prr prepare <pr-url|pr-id> [--repo <path>] [--iteration <n>] [--since <n>]
                              [--depth quick|standard|deep] [--max-files <n>]
                              [--max-tokens <n>] [--rule <path>] [--reset]
-                             [--intent-file <requirements.md>]
+                             [--keep-unchanged] [--intent-file <requirements.md>]
   prr prepare --branch <base-ref> [...]
   prr prepare --working-tree [...]
       Pin the revisions, triage every changed file, build risk-ordered batches
       and write one review payload per batch. Run this once per review.
       --branch reviews the current branch against its merge base with <base-ref>;
-      --working-tree reviews uncommitted and untracked work against HEAD.
+      --working-tree reviews uncommitted and untracked work against HEAD, from
+      a snapshot captured once; later edits are listed by finalize, not read.
       Also writes intent.md (title, description, linked work items or commit
       messages), guidance.md (AGENTS.md / CLAUDE.md / REVIEW.md from the base
       revision), prior-findings.json (threads posted by earlier prr runs) and a
       suggested risk tier. Rules and guidance are always read from the base
       revision, never from the change under review. --intent-file adds a local
       file of requirements or acceptance criteria to intent.md.
+      Re-running prepare on the same revision resumes the earlier pass while
+      the review input (changed files, intent, rules, guidance, depth) is
+      unchanged. When it changed, earlier verdicts are discarded;
+      --keep-unchanged keeps those whose own diff is unchanged. --reset
+      discards verdicts and findings in any case.
 
   prr note --file <path.json> [--dir <run>]
       Record file verdicts, candidate findings, independent challenges
@@ -5386,11 +5832,13 @@ Usage:
 
   prr context --path <p> [--start <n>] [--end <n>] [--rev source|base]
               [--dir <run>]
+  prr context --path <p> --start <line> --column <n> [--rev source|base]
       Read a window of a file at the source revision. Defaults to 120 lines
       from --start; an explicit --end widens it up to 500. Long lines are
-      shortened and one read stops at about 40,000 characters. --rev base reads
-      the file as it was before the change; its line numbers cannot anchor a
-      finding.
+      shortened and one read stops at about 40,000 characters. --column reads
+      up to 4,000 characters of the one line --start, from that column, to
+      continue a shortened line. --rev base reads the file as it was before
+      the change; its line numbers cannot anchor a finding.
 
   prr grep <pattern> [--path <pathspec>] [--regex] [--files-only] [--max <n>]
            [--rev source|base] [--dir <run>]
@@ -5399,6 +5847,8 @@ Usage:
       --regex takes a POSIX extended pattern (a|b, not a\\|b). --rev base
       searches the revision before the change. An invalid pattern is an error,
       never "no match"; --files-only lists every matching file up to --max.
+      A long matching line shows about 200 characters around its first match
+      and that match's column.
 
   prr diff --path <p> [--dir <run>]
       Print the line-numbered diff of any changed file in the run, including
@@ -5541,6 +5991,7 @@ async function main() {
           maxTokens: num(flags["max-tokens"]),
           rule: str(flags.rule),
           reset: flags.reset === true,
+          keepUnchanged: flags["keep-unchanged"] === true,
           ...str(flags.depth) ? { depth: str(flags.depth) } : {},
           ...str(flags["intent-file"]) ? { intentFile: str(flags["intent-file"]) } : {}
         })
@@ -5590,11 +6041,13 @@ async function main() {
       if (!path) throw new Error("`prr context` requires --path.");
       const start = num(flags.start);
       const end = num(flags.end);
+      const column = num(flags.column);
       console.log(
         await readContext({
           path,
           ...start !== void 0 ? { start } : {},
           ...end !== void 0 ? { end } : {},
+          ...column !== void 0 ? { column } : {},
           side: parseSide(str(flags.rev)),
           dir: str(flags.dir)
         })
@@ -5645,7 +6098,7 @@ async function main() {
       const retractFlag = flags.retract;
       const retract = typeof retractFlag === "string" ? retractFlag.split(",").map((id) => id.trim()).filter(Boolean) : void 0;
       const resolveFlag = flags.resolve;
-      const resolve4 = typeof resolveFlag === "string" ? resolveFlag.split(",").map((id) => {
+      const resolve6 = typeof resolveFlag === "string" ? resolveFlag.split(",").map((id) => {
         const n = Number.parseInt(id.trim(), 10);
         if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid --resolve thread id "${id}".`);
         return n;
@@ -5659,7 +6112,7 @@ async function main() {
         ...retract && retract.length > 0 ? { retract } : {},
         updateSummary: flags["update-summary"] === true,
         includePreExisting: flags["include-pre-existing"] === true,
-        ...resolve4 && resolve4.length > 0 ? { resolve: resolve4 } : {},
+        ...resolve6 && resolve6.length > 0 ? { resolve: resolve6 } : {},
         ...resolution ? { resolution } : {},
         ...str(flags.message) ? { messageFile: str(flags.message) } : {},
         allowStale: flags["allow-stale"] === true,

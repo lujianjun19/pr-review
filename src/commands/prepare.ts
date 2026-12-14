@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { AdoClient } from "../ado/client.ts";
 import { getCredential } from "../ado/auth.ts";
 import { parsePrUrl, parseRemoteUrl, remoteUrlFor, webUrlFor } from "../ado/url.ts";
@@ -16,6 +17,7 @@ import {
   repoRoot,
   revParse,
   currentBranch,
+  useSnapshotObjects,
   diffIdentity,
   fileDiff,
   showFile,
@@ -27,6 +29,7 @@ import { renderPayload } from "../core/payload.ts";
 import { loadRules } from "../core/rules.ts";
 import { collapseGeneratedDuplicates } from "../core/generated.ts";
 import { RunStore, runDirFor } from "../core/store.ts";
+import { SNAPSHOT_FILE_LIMIT, captureWorktree, type WorktreeSnapshot } from "../core/snapshot.ts";
 import {
   descriptionState,
   hasAuthoredClaims,
@@ -46,6 +49,7 @@ import {
 import { collectPriorFindings, isOpenThreadStatus } from "../core/priorFindings.ts";
 import { claimsCheckRequired } from "../core/claims.ts";
 import { computeRiskTier } from "../core/riskTier.ts";
+import { changedInputParts, computeInputIdentity, type InputPart } from "../core/inputIdentity.ts";
 import type {
   ChangedFile,
   PriorFinding,
@@ -72,6 +76,11 @@ export interface PrepareArgs {
   rule?: string;
   /** Discard verdicts and findings recorded by an earlier pass over the same revision. */
   reset?: boolean;
+  /**
+   * When the review input changed since an earlier pass, still keep verdicts
+   * whose own diff is unchanged instead of discarding them all.
+   */
+  keepUnchanged?: boolean;
   /** Review thoroughness; standard when absent. */
   depth?: ReviewDepth;
   /** Markdown file with requirements or acceptance criteria to review against. */
@@ -378,6 +387,22 @@ export async function prepare(args: PrepareArgs): Promise<string> {
     };
   }
 
+  // A working tree is captured once; everything below reads that capture, so
+  // edits made while the review runs cannot change what it is about.
+  let snapshot: WorktreeSnapshot | undefined;
+  if (scope.meta.scope === "working-tree") {
+    const objects = join(runDirFor(scope.meta), "snapshot", "objects");
+    const captured = await captureWorktree(root, scope.meta.baseSHA, objects);
+    await useSnapshotObjects(root, objects);
+    snapshot = {
+      tree: captured.tree,
+      objects,
+      capturedAt: new Date().toISOString(),
+      omitted: captured.omitted,
+    };
+    scope.meta.sourceSHA = captured.tree;
+  }
+
   // Review configuration comes from the base revision for every scope: a change
   // under review must not be able to rewrite the rules it is reviewed against.
   const rules = await loadRules(root, args.rule, { rev: scope.meta.baseSHA });
@@ -389,6 +414,21 @@ export async function prepare(args: PrepareArgs): Promise<string> {
   }
 
   let files = triage(changes, scope.trackingIds, { maxFileTokens: 60_000, rules });
+  for (const path of snapshot?.omitted ?? []) {
+    // Not in the snapshot, so not in the diff: listed so it is never missed silently.
+    files.push({
+      path,
+      status: "add",
+      adds: 0,
+      dels: 0,
+      binary: false,
+      category: "unknown",
+      decision: "skip",
+      reason: "not-captured-size-limit",
+      risk: 0,
+      tokens: 0,
+    });
+  }
   const generated = files.filter((file) => file.category === "generated");
   if (generated.length > 1) {
     const contentPairs = await Promise.all(
@@ -444,8 +484,23 @@ export async function prepare(args: PrepareArgs): Promise<string> {
     },
   );
   const riskTier = computeRiskTier(files, rules.alwaysHuman);
+  const intentDoc = scope.intent ? renderIntent(scope.intent) : undefined;
+  const inputIdentity = computeInputIdentity({
+    scope: scope.meta.scope,
+    baseSHA: scope.meta.baseSHA,
+    sourceSHA: scope.meta.sourceSHA,
+    ...(scope.meta.compareTo !== undefined ? { compareTo: scope.meta.compareTo } : {}),
+    files,
+    rules,
+    guidance: guidanceRefs.map((ref) => ({ path: ref.path, content: guidanceContents.get(ref.path) ?? "" })),
+    ...(intentDoc ? { intent: intentDoc } : {}),
+    depth,
+  });
 
   const runDir = runDirFor(scope.meta);
+  const previous = await readPreviousMeta(runDir);
+  const inputChanges = previous ? changedInputParts(previous.inputIdentity, inputIdentity) : [];
+  const inputChanged = inputChanges === "unknown" || inputChanges.length > 0;
   const meta: RunMeta = {
     ...scope.meta,
     runDir,
@@ -455,11 +510,22 @@ export async function prepare(args: PrepareArgs): Promise<string> {
     ...(rules.maxLowFindings !== undefined ? { limits: { maxLowFindings: rules.maxLowFindings } } : {}),
     ...(guidanceRefs.length > 0 ? { guidanceFiles: guidanceRefs.map((ref) => ref.path) } : {}),
     ...(scope.intent && hasAuthoredClaims(scope.intent) ? { intentClaims: true } : {}),
+    inputIdentity,
+    ...(snapshot ? { snapshot } : {}),
   };
 
   const store = await RunStore.create(meta);
   if (args.reset) await store.resetProgress();
-  const carried = await store.reconcileProgress(files, batches);
+  const keepUnchanged = args.keepUnchanged === true;
+  const reconciled = await store.reconcileProgress(files, batches, {
+    inputChanged,
+    keepUnchanged,
+    // Claims quote the intent and are settled against the whole change.
+    resetClaims:
+      inputChanges === "unknown" ||
+      (inputChanges.length > 0 && (!keepUnchanged || inputChanges.includes("intent"))),
+  });
+  const carried = { ...reconciled, inputChanges, keepUnchanged };
 
   if (scope.pullRequest) await store.writePullRequest(scope.pullRequest);
   if (scope.policies) await store.writePolicies(scope.policies);
@@ -468,7 +534,6 @@ export async function prepare(args: PrepareArgs): Promise<string> {
   await store.writeFiles(files);
   await store.writeBatches(batches);
   await store.writePriorFindings(priorFindings);
-  const intentDoc = scope.intent ? renderIntent(scope.intent) : undefined;
   if (intentDoc) await store.writeText("intent.md", intentDoc);
   if (guidanceRefs.length > 0) {
     await store.writeText("guidance.md", renderGuidance(guidanceRefs, guidanceContents));
@@ -534,7 +599,13 @@ interface SummaryInput {
   batches: ReturnType<typeof buildBatches>;
   threadCount: number;
   credSource: string;
-  carried: { kept: number; dropped: number };
+  carried: {
+    kept: number;
+    dropped: number;
+    claimsCleared: number;
+    inputChanges: InputPart[] | "unknown";
+    keepUnchanged: boolean;
+  };
   ruleSources: string[];
   policies?: OptionalEvidence<PolicyEvaluation>;
   builds?: OptionalEvidence<PullRequestStatus>;
@@ -564,8 +635,22 @@ function formatSummary(input: SummaryInput): string {
   } else {
     lines.push(`${meta.scope} · ${meta.title}`);
     lines.push(
-      `source ${meta.sourceSHA.slice(0, 10)} · base ${meta.baseSHA.slice(0, 10)} · ${meta.repoRoot}`,
+      `${meta.snapshot ? "snapshot" : "source"} ${meta.sourceSHA.slice(0, 10)} · base ${meta.baseSHA.slice(0, 10)} · ` +
+        meta.repoRoot,
     );
+    if (meta.snapshot) {
+      lines.push(
+        "  the working tree was captured now; this review reads that capture, and edits made after " +
+          "it are not part of it",
+      );
+      if (meta.snapshot.omitted.length > 0) {
+        lines.push(
+          `  not captured (untracked, over ${SNAPSHOT_FILE_LIMIT / 1024 / 1024} MiB): ` +
+            meta.snapshot.omitted.slice(0, 5).join(", ") +
+            (meta.snapshot.omitted.length > 5 ? `, … ${meta.snapshot.omitted.length - 5} more` : ""),
+        );
+      }
+    }
   }
   lines.push(
     `files ${files.length}: review ${counts.review}, stat-only ${counts["stat-only"]}, skipped ${counts.skip}` +
@@ -653,6 +738,21 @@ function formatSummary(input: SummaryInput): string {
   }
   lines.push("");
   lines.push(`run dir: ${meta.runDir}`);
+  const earlier = carried.kept + carried.dropped + carried.claimsCleared > 0;
+  const changed = carried.inputChanges;
+  if (earlier && (changed === "unknown" || changed.length > 0)) {
+    const what =
+      changed === "unknown"
+        ? "the earlier pass did not record its review input"
+        : `the review input changed since the earlier pass (${changed.join(", ")})`;
+    lines.push(
+      carried.keepUnchanged
+        ? `WARNING: ${what}; --keep-unchanged kept verdicts whose own diff is unchanged. ` +
+            "Check that the other changes do not affect those files."
+        : `${what}: earlier verdicts no longer apply, so review every file again ` +
+            "(--keep-unchanged keeps verdicts whose own diff is unchanged)",
+    );
+  }
   if (carried.kept > 0) {
     lines.push(
       `carried over: ${carried.kept} verdict(s) from an earlier pass whose diff is unchanged ` +
@@ -661,10 +761,24 @@ function formatSummary(input: SummaryInput): string {
   }
   if (carried.dropped > 0) {
     lines.push(
-      `discarded: ${carried.dropped} earlier verdict(s) whose file changed or left the review ` +
-        `scope; review those files again`,
+      `discarded: ${carried.dropped} earlier verdict(s); review those files again`,
     );
+  }
+  if (carried.claimsCleared > 0) {
+    lines.push(`discarded: ${carried.claimsCleared} checked claim record(s); check the description again`);
   }
   lines.push(`next: read ${meta.runDir}/payload/b01.md`);
   return lines.join("\n");
+}
+
+/** Reads the run.json an earlier pass left in this run directory, if any. */
+async function readPreviousMeta(runDir: string): Promise<RunMeta | undefined> {
+  const path = join(runDir, "run.json");
+  if (!existsSync(path)) return undefined;
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as RunMeta;
+  } catch {
+    // An unreadable earlier run records no identity, so it compares as unknown.
+    return {} as RunMeta;
+  }
 }

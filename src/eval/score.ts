@@ -165,8 +165,18 @@ export interface MissedDefect {
   findingId?: string;
 }
 
+/** What produced a scored run, so results can be compared across versions. */
+export interface RunInfo {
+  toolVersion: string;
+  depth: string;
+  scope: string;
+  /** Free text from the manifest, such as the model and host that reviewed. */
+  label?: string;
+}
+
 export interface CaseScore {
   name: string;
+  run?: RunInfo;
   defects: number;
   reported: number;
   truePositives: { defect: LocatedDefect; finding: Finding }[];
@@ -359,6 +369,12 @@ const MISS_LABEL: Record<MissedDefect["outcome"], string> = {
 export function renderCase(score: CaseScore): string {
   const lines = [
     `case ${score.name}`,
+    ...(score.run
+      ? [
+          `run: toolkit ${score.run.toolVersion} · depth ${score.run.depth}` +
+            (score.run.label ? ` · ${score.run.label}` : ""),
+        ]
+      : []),
     `defects ${score.defects} · reported ${score.reported} · TP ${score.truePositives.length} · ` +
       `FP ${score.falsePositives.length} · duplicate hits ${score.duplicateHits.length} · ` +
       `missed ${score.missed.length}`,

@@ -77,19 +77,25 @@ Usage:
   prr prepare <pr-url|pr-id> [--repo <path>] [--iteration <n>] [--since <n>]
                              [--depth quick|standard|deep] [--max-files <n>]
                              [--max-tokens <n>] [--rule <path>] [--reset]
-                             [--intent-file <requirements.md>]
+                             [--keep-unchanged] [--intent-file <requirements.md>]
   prr prepare --branch <base-ref> [...]
   prr prepare --working-tree [...]
       Pin the revisions, triage every changed file, build risk-ordered batches
       and write one review payload per batch. Run this once per review.
       --branch reviews the current branch against its merge base with <base-ref>;
-      --working-tree reviews uncommitted and untracked work against HEAD.
+      --working-tree reviews uncommitted and untracked work against HEAD, from
+      a snapshot captured once; later edits are listed by finalize, not read.
       Also writes intent.md (title, description, linked work items or commit
       messages), guidance.md (AGENTS.md / CLAUDE.md / REVIEW.md from the base
       revision), prior-findings.json (threads posted by earlier prr runs) and a
       suggested risk tier. Rules and guidance are always read from the base
       revision, never from the change under review. --intent-file adds a local
       file of requirements or acceptance criteria to intent.md.
+      Re-running prepare on the same revision resumes the earlier pass while
+      the review input (changed files, intent, rules, guidance, depth) is
+      unchanged. When it changed, earlier verdicts are discarded;
+      --keep-unchanged keeps those whose own diff is unchanged. --reset
+      discards verdicts and findings in any case.
 
   prr note --file <path.json> [--dir <run>]
       Record file verdicts, candidate findings, independent challenges
@@ -112,11 +118,13 @@ Usage:
 
   prr context --path <p> [--start <n>] [--end <n>] [--rev source|base]
               [--dir <run>]
+  prr context --path <p> --start <line> --column <n> [--rev source|base]
       Read a window of a file at the source revision. Defaults to 120 lines
       from --start; an explicit --end widens it up to 500. Long lines are
-      shortened and one read stops at about 40,000 characters. --rev base reads
-      the file as it was before the change; its line numbers cannot anchor a
-      finding.
+      shortened and one read stops at about 40,000 characters. --column reads
+      up to 4,000 characters of the one line --start, from that column, to
+      continue a shortened line. --rev base reads the file as it was before
+      the change; its line numbers cannot anchor a finding.
 
   prr grep <pattern> [--path <pathspec>] [--regex] [--files-only] [--max <n>]
            [--rev source|base] [--dir <run>]
@@ -125,6 +133,8 @@ Usage:
       --regex takes a POSIX extended pattern (a|b, not a\\|b). --rev base
       searches the revision before the change. An invalid pattern is an error,
       never "no match"; --files-only lists every matching file up to --max.
+      A long matching line shows about 200 characters around its first match
+      and that match's column.
 
   prr diff --path <p> [--dir <run>]
       Print the line-numbered diff of any changed file in the run, including
@@ -284,6 +294,7 @@ async function main(): Promise<number> {
           maxTokens: num(flags["max-tokens"]),
           rule: str(flags.rule),
           reset: flags.reset === true,
+          keepUnchanged: flags["keep-unchanged"] === true,
           ...(str(flags.depth) ? { depth: str(flags.depth) as ReviewDepth } : {}),
           ...(str(flags["intent-file"]) ? { intentFile: str(flags["intent-file"]) } : {}),
         }),
@@ -333,11 +344,13 @@ async function main(): Promise<number> {
       if (!path) throw new Error("`prr context` requires --path.");
       const start = num(flags.start);
       const end = num(flags.end);
+      const column = num(flags.column);
       console.log(
         await readContext({
           path,
           ...(start !== undefined ? { start } : {}),
           ...(end !== undefined ? { end } : {}),
+          ...(column !== undefined ? { column } : {}),
           side: parseSide(str(flags.rev)),
           dir: str(flags.dir),
         }),

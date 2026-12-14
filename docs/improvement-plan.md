@@ -445,7 +445,48 @@ Deliberately not adopted: excluding test and benchmark paths by default (it lowe
 any step that calls a model inside the toolkit (a post-filter, a separate analysis model,
 observation-id citations). Verbatim evidence verification remains the factual gate.
 
-## 13. Maintenance policy
+## 13. Backlog from the open-source review CLI's workspace-snapshot release
+
+A later release of the same open-source review CLI pinned workspace reviews to one captured
+snapshot, made resume compare the whole review input, and centred search excerpts on the match.
+Comparing those changes with `prr` gives four backlog items. They are recorded here as a plan, not
+as implemented behaviour. Each comes from reading the source; a test must reproduce the failure
+before the code changes.
+
+| # | Priority | Gap in `prr` | Planned change | Regression test |
+|---|---|---|---|---|
+| 1 | P0 | Resume keeps a verdict when that file's diff identity is unchanged (`reconcileProgress`, `currentVerdicts`). A file whose own diff did not move can still need a new verdict when a related changed file, the intent, rules, guidance or depth changed. | Record a review-input identity in `run.json`: base and source revisions, every changed path with its diff identity (deletions included), effective rules, guidance file contents, intent document and depth, hashed with length-prefixed fields. When it differs on re-prepare, drop all verdicts by default and report why; keep findings, which `finalize` re-verifies. Selective carry-over can come later. | Two changed files where only the second one's diff changes; a changed intent file; a changed depth. Each must clear the first file's verdict. |
+| 2 | P1 | A working-tree review reads live files: the payload, later `context` and `grep` calls, and evidence verification can see different contents. `finalize` detects drift but does not keep the reads consistent while the review runs. | Capture the working tree once in `prepare --working-tree` (an isolated object store or temporary index plus a tree object), and point `WORKTREE` reads, searches and verification at that tree. Report uncaptured files, such as oversized untracked files, as not reviewed. Stop when capture fails; never fall back to live reads. Rules and guidance stay on the base revision. Keep the drift check, so the report can still say the working tree has changed since the review. | Edit a file after `prepare`: `context`, `grep` and `finalize` must still see the captured content. Also cover deletions and re-creations, untracked files, symlinks, and unsupported states such as unresolved merges. |
+| 3 | P1 | `prr grep` prints the first 200 characters of a matching line and `prr context` the first 400 characters of each line. A match far into a minified or generated line is reported but cannot be read or quoted. | `grep`: show a bounded window around the first match, marking text cut before and after it; for a long regex match, show where it starts. `context`: accept a character offset within one line, so the rest of the line can be read in bounded windows. Keep the existing per-read character cap. | Literal and regex matches beyond character 400; multi-byte characters at the window edges; a match longer than the window; evidence quoted from an offset read still verifies. |
+| 4 | P2 | `eval/` has five small synthetic cases, and a finding counts as found when it is near the defect, whatever it says. | Add neutral cases for cross-file contract breaks, concurrency, intent shortfalls, false-positive traps, long lines and working-tree drift. Add an optional manual root-cause check of matched pairs. Record each run's model, host, toolkit version, depth, manifest, duration and tokens, so results can be compared between versions. | Scorer tests for the root-cause check, and fixtures for each new case. |
+
+Order: 3 first (small and self-contained), then 1, then 2 as a separate change. Grow 4 alongside them,
+so each change is measured against the same cases.
+
+Status:
+
+- ✅ 3: `prr grep` centres long lines on the first match and gives its column;
+  `prr context --start <line> --column <n>` reads 4,000 characters of one line from a column.
+- ✅ 1: `run.json` records `inputIdentity`. A re-prepare whose input changed (or whose earlier pass
+  has no identity) discards every verdict and names the parts that changed; checked claims are
+  cleared too. `--keep-unchanged` keeps verdicts whose own diff is unchanged, with a warning, and
+  still clears claims when the intent changed.
+- ✅ 2: `prepare --working-tree` captures the working tree into a tree object, using a copy of the
+  user's index (timestamps kept, so git's racy-file check still holds) and a private object
+  directory in the run directory. All reads use it. Untracked files over 8 MiB are listed as
+  `not-captured-size-limit`; unresolved merges stop `prepare`. `finalize` lists files changed after
+  the capture, records them as `changedSinceSnapshot` in `result.json`, and no longer blocks on
+  them. `prr exec` counts a run as on the reviewed code only while the working tree still matches
+  the snapshot. Runs prepared before snapshots existed keep the old live reads and blocking check.
+- ◐ 4: added `csv-trim-contract`, `key-validation-claim` and `inclusive-range`; scores record the
+  toolkit version, depth and an optional manifest `label`. Not done yet: concurrency and long-line
+  cases, and a manual check that a matched finding names the same root cause as the defect.
+
+Deliberately not adopted: a separate analysis or impact model. `--intent-file`, description claims and
+the optional **Behavior changes** section already cover requirements-aware review without calling a
+model from the toolkit.
+
+## 14. Maintenance policy
 
 Keep this plan architectural and repository-agnostic. Do not record private pull request URLs,
 organization names, repository names, customer names, local filesystem paths, tokens, or credentials

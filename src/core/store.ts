@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { run } from "../util/proc.ts";
+import { useSnapshotObjects } from "./git.ts";
 import type {
   Batch,
   ChangedFile,
@@ -43,7 +44,10 @@ export function runDirFor(meta: {
   sourceSHA: string;
   targetSHA: string;
 }): string {
-  const revision = meta.sourceSHA === "WORKTREE" ? meta.targetSHA : meta.sourceSHA;
+  // A working tree is keyed by HEAD, not by its snapshot, so an edit resumes
+  // the same run instead of starting a new one.
+  const revision =
+    meta.scope === "working-tree" || meta.sourceSHA === "WORKTREE" ? meta.targetSHA : meta.sourceSHA;
   const subject =
     meta.scope === "ado-pr"
       ? `${meta.org}-${meta.repo}-pr${meta.prId}`
@@ -173,8 +177,23 @@ export class RunStore {
     return join(this.dir, ...parts);
   }
 
-  meta(): Promise<RunMeta> {
-    return readJson<RunMeta>(this.path("run.json"), undefined as unknown as RunMeta);
+  /**
+   * Reads run.json.
+   *
+   * A working-tree review reads its snapshot, whose objects live outside the
+   * repository, so every command on such a run makes them visible here.
+   */
+  async meta(): Promise<RunMeta> {
+    const meta = await readJson<RunMeta>(this.path("run.json"), undefined as unknown as RunMeta);
+    if (meta?.snapshot) {
+      if (!existsSync(meta.snapshot.objects)) {
+        throw new Error(
+          "The working-tree snapshot of this run is missing; re-run `prr prepare --working-tree`.",
+        );
+      }
+      await useSnapshotObjects(meta.repoRoot, meta.snapshot.objects);
+    }
+    return meta;
   }
 
   writePullRequest(value: unknown): Promise<void> {
@@ -280,21 +299,33 @@ export class RunStore {
   }
 
   /**
-   * Keeps recorded verdicts only where they still describe the prepared diff.
+   * Keeps recorded verdicts only where they still describe the prepared review.
    *
    * Re-running `prepare` on the same run directory is normally a resume, but
    * the run is keyed by the source revision alone: the base can move, the scope
-   * can narrow with --since, and a working tree changes without any revision
-   * changing at all. A verdict carries over only when its file is still
-   * reviewable and its diff identity is unchanged; anything else must be read
-   * again. Findings are kept: finalize re-verifies them against the revision.
+   * can narrow with --since, a working tree changes without any revision
+   * changing at all, and the intent, rules, guidance or depth can differ. A
+   * file's verdict vouches for more than its own diff, so when the review input
+   * changed (`inputChanged`) every verdict is discarded. `keepUnchanged` asks to
+   * keep verdicts whose own diff is unchanged anyway. Either way, a verdict
+   * carries over only when its file is still reviewable and its diff identity
+   * is unchanged. Findings are kept: finalize re-verifies them against the
+   * revision. Checked claims are cleared with `resetClaims`.
    */
   async reconcileProgress(
     files: ChangedFile[],
     batches: Batch[],
-  ): Promise<{ kept: number; dropped: number }> {
+    opts: { inputChanged?: boolean; keepUnchanged?: boolean; resetClaims?: boolean } = {},
+  ): Promise<{ kept: number; dropped: number; claimsCleared: number }> {
+    let claimsCleared = 0;
+    if (opts.resetClaims) {
+      const ledger = await this.readClaims();
+      claimsCleared = ledger.claims.length + (ledger.none !== undefined ? 1 : 0);
+      if (claimsCleared > 0) await this.writeClaims({ claims: [] });
+    }
     const verdicts = await this.readVerdicts();
-    if (verdicts.length === 0) return { kept: 0, dropped: 0 };
+    if (verdicts.length === 0) return { kept: 0, dropped: 0, claimsCleared };
+    const discardAll = opts.inputChanged === true && opts.keepUnchanged !== true;
     const byPath = new Map(files.map((f) => [f.path, f]));
     const batchOf = new Map(batches.flatMap((b) => b.files.map((path) => [path, b.id] as const)));
     const keptPaths = new Set<string>();
@@ -304,6 +335,7 @@ export class RunStore {
       allPaths.add(verdict.path);
       const file = byPath.get(verdict.path);
       if (
+        discardAll ||
         file?.decision !== "review" ||
         file.diffHash === undefined ||
         verdict.diffHash !== file.diffHash
@@ -315,7 +347,7 @@ export class RunStore {
     }
     const lines = kept.map((v) => JSON.stringify(v)).join("\n");
     await writeFile(this.path("verdicts.jsonl"), kept.length ? `${lines}\n` : "", "utf8");
-    return { kept: keptPaths.size, dropped: allPaths.size - keptPaths.size };
+    return { kept: keptPaths.size, dropped: allPaths.size - keptPaths.size, claimsCleared };
   }
 
   /**

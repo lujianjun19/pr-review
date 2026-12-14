@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../util/proc.ts";
 import { otherChangedFiles } from "../core/payload.ts";
+import { locate } from "../core/locate.ts";
 import { prepare } from "./prepare.ts";
 import { changedFileDiff, parseSide, readContext, searchRevision } from "./inspect.ts";
 import type { Batch, ChangedFile } from "../types.ts";
@@ -182,4 +183,63 @@ test("context reads are bounded in characters and name directories as such", asy
   assert.match(wide, new RegExp(`continue with --start ${shownEnd + 1}`));
 
   await assert.rejects(() => readContext({ path: "src", dir }), /src is a directory/);
+});
+
+test("a match deep in a long line is shown, and the line can be read on from its column", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "prr-inspect-match-"));
+  const cache = await mkdtemp(join(tmpdir(), "prr-inspect-match-cache-"));
+  const oldHome = process.env.PR_REVIEW_HOME;
+  process.env.PR_REVIEW_HOME = cache;
+  t.after(async () => {
+    if (oldHome === undefined) delete process.env.PR_REVIEW_HOME;
+    else process.env.PR_REVIEW_HOME = oldHome;
+    await rm(root, { recursive: true, force: true });
+    await rm(cache, { recursive: true, force: true });
+  });
+  const git = (args: string[]) => run("git", args, { cwd: root });
+  await git(["init", "-q", "-b", "main"]);
+  await git(["config", "user.email", "e@x"]);
+  await git(["config", "user.name", "E"]);
+  await mkdir(join(root, "src"), { recursive: true });
+  await writeFile(join(root, "src/a.ts"), "export const a = 1;\n", "utf8");
+  await git(["add", "."]);
+  await git(["commit", "-q", "-m", "init"]);
+  await git(["checkout", "-q", "-b", "feature"]);
+  const prefix = `  var x=${"1+".repeat(5_000)}`;
+  const line = `${prefix}retryLimit(7);${"2+".repeat(5_000)}0;`;
+  await writeFile(join(root, "src/bundle.js"), `${line}\n`, "utf8");
+  await git(["add", "."]);
+  await git(["commit", "-q", "-m", "bundle"]);
+  const out = await prepare({ branch: "main", repo: root });
+  const dir = /^run dir: (.+)$/m.exec(out)![1];
+  const column = prefix.length + 1;
+
+  for (const regex of [false, true]) {
+    const found = await searchRevision({ pattern: regex ? "retryLimit\\([0-9]+\\)" : "retryLimit(7)", regex, dir });
+    assert.match(found, /src\/bundle\.js:1: \[… \d+ chars\] [12+]*retryLimit\(7\);[02+]* \[… \d+ chars\]/);
+    assert.match(found, new RegExp(`match at column ${column} of ${line.length}`));
+    assert.match(found, /--column <n>/);
+    assert.ok(found.length < 1_000, `printed ${found.length} characters`);
+  }
+
+  const part = await readContext({ path: "src/bundle.js", start: 1, column, dir });
+  assert.match(part, new RegExp(`line 1 columns ${column}-${column + 3_999} of `));
+  assert.match(part, /^ {4}1 retryLimit\(7\);2\+/m);
+  assert.match(part, new RegExp(`continue with --start 1 --column ${column + 4_000}`));
+  // A quote taken from a column read anchors like any other evidence.
+  const quoted = /^ {4}1 (retryLimit\(7\);2\+2\+)/m.exec(part)![1];
+  assert.deepEqual(locate(`${line}\n`, quoted), { startLine: 1, endLine: 1 });
+
+  const shortened = await readContext({ path: "src/bundle.js", dir });
+  assert.match(shortened, /read on with --start <line> --column 401/);
+
+  await assert.rejects(() => readContext({ path: "src/bundle.js", column: 5, dir }), /--column needs --start/);
+  await assert.rejects(
+    () => readContext({ path: "src/bundle.js", start: 1, end: 2, column: 5, dir }),
+    /omit --end/,
+  );
+  await assert.rejects(
+    () => readContext({ path: "src/bundle.js", start: 1, column: 999_999, dir }),
+    /past its end/,
+  );
 });

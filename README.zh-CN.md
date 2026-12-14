@@ -12,11 +12,12 @@
 - 从 **base revision** 读取规则和仓库指引（`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、Copilot instructions），PR 无法改写自己的审查规则
 - 给出建议的风险档位（0/1/2 名人工审批人），仅作建议
 - 识别早先 prr 发布的 thread，带上作者回复，并检查其证据在新 revision 是否仍存在（文件改名后跟随到新路径）
+- 对同一 revision 重新 `prepare` 时，只有审查输入（变更文件集合、意图、规则、指引、深度）完全未变才续用上一轮结果；否则说明变化的部分并丢弃先前的 verdict 和 claim 核对（`--keep-unchanged` 保留自身 diff 未变的 verdict）
 - 从 source revision 验证 finding 的证据；阻塞级 finding 必须经过独立反驳性复核（challenge）；反驳必须引用可校验的代码，受保护主题的反驳只降为 Open Question
-- 每个 payload 列出其他批次的变更文件，`prr diff` 查看任一变更，`--rev base` 读取或搜索变更前的代码；读取按行数和字符数双重限额，搜索失败（如正则无效）直接报错，不会显示成“无匹配”
+- 每个 payload 列出其他批次的变更文件，`prr diff` 查看任一变更，`--rev base` 读取或搜索变更前的代码；读取按行数和字符数双重限额，搜索结果中的长行围绕命中位置显示，`--column` 可从任意列继续读，搜索失败（如正则无效）直接报错，不会显示成“无匹配”
 - 逐条核对 PR 描述中的具体陈述（claim，如“X 已防护”“Y 行为不变”）：引用必须出自 `intent.md`，成立须引用代码，部分成立或不成立须对应 finding 或待确认问题；未核对完 finalize 会阻断
 - 按路径阈值和 Low 上限抑制 finding；区分本次引入与既有（pre-existing）问题
-- 检查文件覆盖率、去重候选（含同一次运行中落在相同行的 finding）和评论位置，证据可跨空行定位，生成 `result.json`（计数和建议 verdict）；verdict 只对记录时的那份 diff 有效，working tree 在 `prepare` 后被修改时 finalize 会阻断
+- 检查文件覆盖率、去重候选（含同一次运行中落在相同行的 finding）和评论位置，证据可跨空行定位，生成 `result.json`（计数和建议 verdict）；verdict 只对记录时的那份 diff 有效；working tree 审查在 `prepare` 时捕获一次私有快照（不改动用户的 index 和对象库），之后的读取、搜索和证据校验都基于该快照，快照后的修改由 finalize 列出，不会混入本次审查
 - 生成 Markdown、JSON、SARIF
 - `prr exec --record` 运行验证命令时去掉环境中的凭据变量，超时会结束整个进程树，并记录是否在被审 revision 上运行；`--at source` 在临时 worktree 中按被审 revision 运行
 - 在用户明确授权后幂等发布 inline comments（跨 iteration 也不重复），并可关闭早先 prr 的 thread；发布前检查 PR 是否已有更新的 iteration 或已关闭（检查无法完成时会重试，仍失败则停止发布），任一评论发布失败时以非零退出并暂缓 summary；`--resolve` 在本次仍报告同一缺陷或证据仍在时保持 thread 打开
@@ -48,8 +49,10 @@ node bin/prr.mjs prepare <pr-url-or-id> --depth deep    # quick | standard（默
 node bin/prr.mjs prepare --branch main
 node bin/prr.mjs prepare --working-tree
 node bin/prr.mjs prepare --branch main --intent-file requirements.md   # 按需求文件审查
+node bin/prr.mjs prepare --working-tree --keep-unchanged   # 续审时保留自身 diff 未变的 verdict
 node bin/prr.mjs context --path src/example.ts --start 40
 node bin/prr.mjs context --path src/example.ts --rev base   # 变更前的版本
+node bin/prr.mjs context --path dist/bundle.js --start 1 --column 8001   # 长行从指定列继续读
 node bin/prr.mjs diff --path src/other.ts                    # 其他批次的变更文件
 node bin/prr.mjs grep createOrder --files-only
 node bin/prr.mjs rules check src/example.ts

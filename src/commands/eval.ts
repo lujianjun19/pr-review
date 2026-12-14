@@ -24,7 +24,12 @@ export interface EvalScoreArgs {
   format?: "text" | "json";
 }
 
-async function scoreOne(truthPath: string, dir: string | undefined, tolerance: number): Promise<CaseScore> {
+async function scoreOne(
+  truthPath: string,
+  dir: string | undefined,
+  tolerance: number,
+  label?: string,
+): Promise<CaseScore> {
   const truth = parseTruth(await readFile(truthPath, "utf8"), truthPath);
   const store = await RunStore.open(dir);
   const meta = await store.meta();
@@ -47,7 +52,15 @@ async function scoreOne(truthPath: string, dir: string | undefined, tolerance: n
       return hit && hit !== "ambiguous" ? { ...f, line: hit.startLine, endLine: hit.endLine } : f;
     }),
   );
-  return scoreCase(truth.name ?? truthPath, located, defects, tolerance);
+  return {
+    ...scoreCase(truth.name ?? truthPath, located, defects, tolerance),
+    run: {
+      toolVersion: meta.toolVersion,
+      depth: meta.depth ?? "standard",
+      scope: meta.scope,
+      ...(label ? { label } : {}),
+    },
+  };
 }
 
 /**
@@ -71,11 +84,16 @@ export async function evalScore(args: EvalScoreArgs): Promise<string> {
     }
     const root = dirname(manifestPath);
     for (const [i, entry] of raw.cases.entries()) {
-      const c = entry as { truth?: unknown; dir?: unknown };
+      const c = entry as { truth?: unknown; dir?: unknown; label?: unknown };
       if (typeof c.truth !== "string" || typeof c.dir !== "string") {
         throw new Error(`${args.manifest}: cases[${i}] needs "truth" and "dir".`);
       }
-      scores.push(await scoreOne(resolve(root, c.truth), resolve(root, c.dir), tolerance));
+      if (c.label !== undefined && typeof c.label !== "string") {
+        throw new Error(`${args.manifest}: cases[${i}].label must be a string.`);
+      }
+      scores.push(
+        await scoreOne(resolve(root, c.truth), resolve(root, c.dir), tolerance, c.label as string | undefined),
+      );
     }
   } else {
     if (!args.truth) throw new Error("`prr eval score` needs --truth <file> or --manifest <file>.");

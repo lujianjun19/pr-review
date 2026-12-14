@@ -231,7 +231,7 @@ test("eval score: a scripted review of a case is scored end to end", async (t) =
   assert.equal((await finalize({ dir })).ok, true);
 
   const text = await evalScore({ truth: join(caseDir, "case.json"), dir });
-  assert.match(text, /^case cache-key/);
+  assert.match(text, /^case cache-key\nrun: toolkit \S+ · depth standard\n/);
   assert.match(text, /defects 2 · reported 2 · TP 1 · FP 1 · duplicate hits 0 · missed 1/);
   assert.match(text, /precision 0\.50 · recall 0\.50 · F1 0\.50/);
   assert.match(text, /D1 src\/cache\.ts:\d+ — found, then refuted by the challenge/);
@@ -240,11 +240,20 @@ test("eval score: a scripted review of a case is scored end to end", async (t) =
   const manifest = join(scratch, "manifest.json");
   await writeFile(
     manifest,
-    JSON.stringify({ cases: [{ truth: join(caseDir, "case.json"), dir }, { truth: join(caseDir, "case.json"), dir }] }),
+    JSON.stringify({
+      cases: [
+        { truth: join(caseDir, "case.json"), dir, label: "model A on host B" },
+        { truth: join(caseDir, "case.json"), dir },
+      ],
+    }),
     "utf8",
   );
   const json = JSON.parse(await evalScore({ manifest, format: "json" }));
   assert.equal(json.cases.length, 2);
+  assert.deepEqual(
+    json.cases.map((c: { run: { depth: string; scope: string; label?: string } }) => [c.run.depth, c.run.scope, c.run.label]),
+    [["standard", "branch", "model A on host B"], ["standard", "branch", undefined]],
+  );
   assert.equal(json.total.truePositives, 2);
   assert.equal(json.total.missedBy["refuted-by-challenge"], 2);
   assert.equal(json.total.recall, 0.5);

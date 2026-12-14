@@ -1,0 +1,15 @@
+{
+  "name": "csv-trim-contract",
+  "description": "A parser stops trimming fields while its caller, changed in the same commit, still relies on trimmed fields.",
+  "intent": "Validate the CSV header and avoid copying fields\n\nparseRows() now rejects files whose header is not id,name. splitRow() returns fields as written to avoid an extra copy on large imports; behaviour is otherwise unchanged.",
+  "defects": [
+    {
+      "id": "D1",
+      "path": "src/csv.ts",
+      "evidence": "return line.split(\",\");",
+      "severity": "medium",
+      "category": "bug",
+      "description": "splitRow() no longer trims, so a header such as \"id, name\" is now rejected and ids and names keep surrounding spaces, contrary to \"behaviour is otherwise unchanged\"."
+    }
+  ]
+}

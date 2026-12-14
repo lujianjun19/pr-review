@@ -1,5 +1,7 @@
 import { RunStore } from "../core/store.ts";
 import { fileDiff, grepAtRev, grepFilesAtRev, pathKind, showFile } from "../core/git.ts";
+import type { GrepMatch } from "../core/git.ts";
+import { excerptAround, firstMatch, renderExcerpt, sliceFromColumn } from "../core/excerpt.ts";
 import { annotateDiff } from "../core/payload.ts";
 import type { RunMeta } from "../types.ts";
 
@@ -19,6 +21,12 @@ export const MAX_LINE_CHARS = 400;
 
 /** Most characters one `prr context` read prints, however the lines are shaped. */
 export const MAX_CONTEXT_CHARS = 40_000;
+
+/** Characters of one line a `prr context --column` read prints. */
+export const COLUMN_READ_CHARS = 4_000;
+
+/** Characters of a matching line `prr grep` prints, placed around the first match. */
+export const GREP_EXCERPT_CHARS = 200;
 
 /** Most annotated lines `prr diff` prints before pointing at `prr context`. */
 export const MAX_DIFF_LINES = 1000;
@@ -48,6 +56,8 @@ export interface ContextArgs {
   path: string;
   start?: number;
   end?: number;
+  /** Reads line `start` only, from this 1-based column. */
+  column?: number;
   side?: RevisionSide;
   dir?: string;
 }
@@ -85,6 +95,7 @@ export async function readContext(args: ContextArgs): Promise<string> {
   }
 
   const lines = content.split("\n");
+  if (args.column !== undefined) return readColumns(path, sideLabel(meta, side), lines, args);
   const start = Math.max(1, args.start ?? 1);
   // A default window that answers "what does this function do" without pulling a
   // whole file into the conversation. An explicit --end may widen it up to the
@@ -111,9 +122,45 @@ export async function readContext(args: ContextArgs): Promise<string> {
   }
   const notes: string[] = [];
   if (end < lines.length) notes.push(`... ${lines.length - end} more line(s); continue with --start ${end + 1}`);
-  if (clipped > 0) notes.push(`(${clipped} long line(s) shortened; quote evidence from the shown part only)`);
+  if (clipped > 0) {
+    notes.push(
+      `(${clipped} long line(s) shortened; quote evidence from the shown part only, or read on with ` +
+        `--start <line> --column ${MAX_LINE_CHARS + 1})`,
+    );
+  }
   const suffix = notes.length > 0 ? `\n${notes.join("\n")}` : "";
   return `${path} @ ${sideLabel(meta, side)} lines ${start}-${end} of ${lines.length}\n${slice.join("\n")}${suffix}`;
+}
+
+/**
+ * Reads part of one long line, from a column.
+ *
+ * A normal read shortens long lines and a search shows only the part around
+ * its match, so the rest of a minified or generated line would otherwise be
+ * out of reach. This continues it in bounded steps.
+ */
+function readColumns(path: string, at: string, lines: string[], args: ContextArgs): string {
+  if (args.start === undefined) throw new Error("--column needs --start <line>: it reads one line.");
+  if (args.end !== undefined) throw new Error("--column reads one line; omit --end.");
+  const column = args.column!;
+  if (!Number.isInteger(column) || column < 1) throw new Error("--column must be a positive integer.");
+  const lineNumber = args.start;
+  if (lineNumber < 1 || lineNumber > lines.length) {
+    throw new Error(`${path} has ${lines.length} line(s); --start ${lineNumber} is outside it.`);
+  }
+  const line = lines[lineNumber - 1];
+  if (column > line.length + 1) {
+    throw new Error(`line ${lineNumber} of ${path} has ${line.length} characters; --column ${column} is past its end.`);
+  }
+  const part = sliceFromColumn(line, column, COLUMN_READ_CHARS);
+  const last = part.startColumn + part.text.length - 1;
+  const header =
+    `${path} @ ${at} line ${lineNumber} columns ${part.startColumn}-${last} of ${line.length}`;
+  const more =
+    part.after > 0
+      ? `\n... ${part.after} more char(s); continue with --start ${lineNumber} --column ${last + 1}`
+      : "";
+  return `${header}\n${String(lineNumber).padStart(5, " ")} ${part.text}${more}`;
 }
 
 export interface GrepArgs {
@@ -161,11 +208,34 @@ export async function searchRevision(args: GrepArgs): Promise<string> {
   const { matches, truncated } = await grepAtRev(meta.repoRoot, rev, args.pattern, opts);
   if (matches.length === 0) return noMatch(args.pattern, mode, scope, at);
 
-  const lines = matches.map((m) => `${m.path}:${m.line}: ${m.text.slice(0, 200)}`);
+  const lines = matches.map((m) => renderMatch(m, args.pattern, args.regex === true));
   const header = `${matches.length} match(es) for ${JSON.stringify(args.pattern)} (${mode})${scope} at ${at}`;
+  const long = matches.some((m) => m.text.length > GREP_EXCERPT_CHARS);
+  const hint = long
+    ? "\n(long lines show the part around the first match; read more with " +
+      "prr context --path <p> --start <line> --column <n>)"
+    : "";
   return truncated
-    ? `${header} (capped at ${max}; narrow with --path or --files-only)\n${lines.join("\n")}`
-    : `${header}\n${lines.join("\n")}`;
+    ? `${header} (capped at ${max}; narrow with --path or --files-only)\n${lines.join("\n")}${hint}`
+    : `${header}\n${lines.join("\n")}${hint}`;
+}
+
+/**
+ * One search hit, bounded around the match.
+ *
+ * Cutting a long line at its start would report a match the reader cannot see,
+ * so the view is placed on the first match, and its column is given for a
+ * follow-up read.
+ */
+function renderMatch(match: GrepMatch, pattern: string, regex: boolean): string {
+  if (match.text.length <= GREP_EXCERPT_CHARS) return `${match.path}:${match.line}: ${match.text}`;
+  const span = firstMatch(match.text, pattern, regex);
+  const excerpt = excerptAround(match.text, GREP_EXCERPT_CHARS, span);
+  const where = span
+    ? `match at column ${match.indent + span.index + 1}`
+    : "match position unknown";
+  const length = match.indent + match.text.length;
+  return `${match.path}:${match.line}: ${renderExcerpt(excerpt)} (${where} of ${length})`;
 }
 
 /**
