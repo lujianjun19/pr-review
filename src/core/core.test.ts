@@ -134,6 +134,19 @@ test("buildBatches keeps an implementation with its test", () => {
   assert.ok(!withImpl.files.includes("docs/unrelated.md"));
 });
 
+test("buildBatches pairs test_ and _test names with their implementation", () => {
+  for (const [impl, spec] of [
+    ["app/pager.py", "tests/test_pager.py"],
+    ["pkg/cache.go", "pkg/cache_test.go"],
+  ]) {
+    const batches = buildBatches(
+      [file(impl), file("pkg/other.go"), file(spec, { category: "test" })],
+      { maxFiles: 2, maxTokens: 10_000, planFileLines: 50, planGroupLines: 100 },
+    );
+    assert.ok(batches.find((b) => b.files.includes(impl))!.files.includes(spec), `${impl} + ${spec}`);
+  }
+});
+
 test("buildBatches covers every reviewable file exactly once", () => {
   const files = Array.from({ length: 37 }, (_, i) =>
     file(`src/mod${i % 5}/file${i}.ts`, { risk: (i % 7) + 1, tokens: 3000 }),

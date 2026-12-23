@@ -237,6 +237,25 @@ export async function loadRules(
 }
 
 /**
+ * Patterns written with a backslash, as `field: pattern`.
+ *
+ * Globs match `/`-separated paths and take a backslash literally, so such a
+ * pattern matches nothing and the rule, exclusion or risk signal it declares is
+ * silently absent.
+ */
+export function backslashGlobs(resolved: ResolvedRules): string[] {
+  const fields: [string, string[]][] = [
+    ["rules", resolved.entries.map((entry) => entry.path)],
+    ["exclude", resolved.exclude],
+    ["alwaysHuman", resolved.alwaysHuman],
+    ["riskPaths", resolved.riskPaths.map((entry) => entry.path)],
+  ];
+  return fields.flatMap(([field, globs]) =>
+    globs.filter((glob) => glob.includes("\\")).map((glob) => `${field}: ${glob}`),
+  );
+}
+
+/**
  * Returns the checklist for one path.
  *
  * At most one user rule applies — the first that matches — because a file

@@ -222,3 +222,36 @@ test("a failed fetch reports the error without the credential it was given", asy
     },
   );
 });
+
+test("fetching the pinned commits leaves a complete clone complete, and a shallow one shallow", async (t) => {
+  const origin = await repo(t);
+  await origin.put("a.ts", "1\n");
+  await origin.commit("c1");
+  await origin.put("a.ts", "2\n");
+  await origin.commit("c2");
+  const url = `file://${origin.root}`;
+  const clones = await mkdtemp(join(tmpdir(), "prr-clones-"));
+  t.after(() => rm(clones, { recursive: true, force: true }));
+  const clone = async (name: string, extra: string[]) => {
+    const dir = join(clones, name);
+    await run("git", ["clone", "-q", ...extra, url, dir], { cwd: clones });
+    return (args: string[]) => run("git", args, { cwd: dir });
+  };
+  const full = await clone("full", []);
+  const shallow = await clone("shallow", ["--depth=1"]);
+
+  // Commits neither clone has yet, as a pull request's source commit is.
+  await origin.git(["checkout", "-q", "-b", "feature"]);
+  await origin.put("a.ts", "3\n");
+  await origin.commit("c3");
+  await origin.put("a.ts", "4\n");
+  const tip = await origin.commit("c4");
+
+  await fetchCommits(join(clones, "full"), url, [tip], "Bearer synthetic"); // public-safety: allow
+  assert.equal(await full(["rev-parse", "--is-shallow-repository"]), "false");
+  assert.equal(await full(["rev-list", "--count", tip]), "4");
+
+  await fetchCommits(join(clones, "shallow"), url, [tip], "Bearer synthetic"); // public-safety: allow
+  assert.equal(await shallow(["rev-parse", "--is-shallow-repository"]), "true");
+  assert.equal(await shallow(["rev-list", "--count", tip]), "1");
+});

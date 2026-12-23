@@ -452,6 +452,8 @@ Further keys, all optional:
 
 For a review, the project file is read from the **base revision**, so a change cannot rewrite its own
 rules. `prr rules check <path>` reads the working tree by default (`--rev <ref>` reads a revision).
+A pattern written with a backslash matches nothing; when `prepare` warns about one, say so in the
+Summary.
 Suggest writing a rule when the same project-specific correction keeps coming up; do not create or
 edit the file yourself without being asked.
 

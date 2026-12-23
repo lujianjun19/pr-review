@@ -85,6 +85,12 @@ function validateFinding(raw: Partial<Finding>, index: number, knownPaths: Set<s
     }
   }
 
+  // Anything but `true` counts as introduced by this change, so a string "true"
+  // would silently turn a pre-existing defect into a blocking one.
+  if (raw.preExisting != null && typeof raw.preExisting !== "boolean") {
+    fail(`${where}: "preExisting" must be true or false.`);
+  }
+
   const verification = validateVerification(raw.verification, where);
   if (assertsDependencyApi(raw.problem!, raw.fix!) && verification === undefined) {
     fail(

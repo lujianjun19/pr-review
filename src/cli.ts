@@ -8,7 +8,7 @@ import { currentVerdicts, RunStore } from "./core/store.ts";
 import { claimsCheckRequired } from "./core/claims.ts";
 import { repoRoot } from "./core/git.ts";
 import { changedFileDiff, parseSide, readContext, searchRevision } from "./commands/inspect.ts";
-import { loadRules, rulesForPath, isExcludedByRules, minSeverityForPath, riskPathsFor } from "./core/rules.ts";
+import { loadRules, backslashGlobs, rulesForPath, isExcludedByRules, minSeverityForPath, riskPathsFor } from "./core/rules.ts";
 import { TOOL_VERSION } from "./version.ts";
 import type { ReviewDepth, VerdictValue } from "./types.ts";
 
@@ -213,6 +213,9 @@ async function rulesCheck(
       ? `rule files: ${resolved.sources.join(", ")}`
       : "rule files: none (built-in rules only)",
   );
+  for (const glob of backslashGlobs(resolved)) {
+    lines.push(`WARNING: ${glob} contains a backslash and will not match; separate directories with "/"`);
+  }
   if (isExcludedByRules(path, resolved)) {
     lines.push("excluded: yes — this path is skipped before review");
     return lines.join("\n");

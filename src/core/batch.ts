@@ -50,10 +50,10 @@ function dirOf(path: string): string {
 /** Strips test and extension decorations so an implementation and its tests share a stem. */
 function stemOf(path: string): string {
   let base = path.slice(path.lastIndexOf("/") + 1);
-  base = base.replace(/\.(test|spec)\b/i, "");
+  base = base.replace(/\.(test|spec)\b/i, "").replace(/^test_/i, "");
   const dot = base.indexOf(".");
   if (dot > 0) base = base.slice(0, dot);
-  return base.replace(/(Tests?|Spec)$/i, "").toLowerCase();
+  return base.replace(/_?(Tests?|Spec)$/i, "").toLowerCase();
 }
 
 /** Nearest common ancestor directory, used to label a batch. */

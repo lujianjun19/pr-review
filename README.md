@@ -38,8 +38,9 @@ Only the pull request scope can post comments; the others end at the report.
 
 - Node 18 or later, and git.
 - A credential: `AZURE_DEVOPS_EXT_PAT` in the environment, otherwise `az login`.
-- Run from inside a clone of the repository under review. Only the two pinned commits are fetched;
-  your working tree is never touched.
+- Run from inside a clone of the repository under review. Only the two pinned commits are fetched
+  (a shallow clone stays shallow; a complete one stays complete), and your working tree is never
+  touched.
 
 ## Install
 
@@ -135,7 +136,8 @@ a label count once; globs are case-sensitive.
 
 During a review the project file is read from the base revision; a change to it takes effect once
 merged, and `prepare` warns when the change under review edits it. Check what applies to a file with
-`prr rules check <path>` (`--rev <ref>` to read a revision).
+`prr rules check <path>` (`--rev <ref>` to read a revision). Globs separate directories with `/`;
+`prepare` and `rules check` warn about a pattern written with a backslash, which matches nothing.
 
 ## Review depth
 

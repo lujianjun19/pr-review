@@ -428,13 +428,14 @@ async function fetchCommits(cwd, url, shas, authHeader) {
     if (!await hasCommit(cwd, sha)) missing.push(sha);
   }
   if (missing.length === 0) return;
+  const shallow = await run2("git", ["rev-parse", "--is-shallow-repository"], { cwd });
   await run2(
     "git",
     [
       "-c",
       `http.extraHeader=Authorization: ${authHeader}`,
       "fetch",
-      "--depth=1",
+      ...shallow === "true" ? ["--depth=1"] : [],
       "--no-tags",
       "--quiet",
       url,
@@ -1061,6 +1062,17 @@ async function loadRules(repoRoot2, explicitPath, opts = {}) {
     ...maxLowFindings !== void 0 ? { maxLowFindings } : {}
   };
 }
+function backslashGlobs(resolved) {
+  const fields = [
+    ["rules", resolved.entries.map((entry) => entry.path)],
+    ["exclude", resolved.exclude],
+    ["alwaysHuman", resolved.alwaysHuman],
+    ["riskPaths", resolved.riskPaths.map((entry) => entry.path)]
+  ];
+  return fields.flatMap(
+    ([field, globs]) => globs.filter((glob) => glob.includes("\\")).map((glob) => `${field}: ${glob}`)
+  );
+}
 function rulesForPath(path, resolved) {
   const userRule = resolved.entries.find((entry) => matchesGlob(path, entry.path));
   const builtin = BUILTIN_RULES.find((entry) => matchesGlob(path, entry.path));
@@ -1324,10 +1336,10 @@ function dirOf(path) {
 }
 function stemOf(path) {
   let base = path.slice(path.lastIndexOf("/") + 1);
-  base = base.replace(/\.(test|spec)\b/i, "");
+  base = base.replace(/\.(test|spec)\b/i, "").replace(/^test_/i, "");
   const dot = base.indexOf(".");
   if (dot > 0) base = base.slice(0, dot);
-  return base.replace(/(Tests?|Spec)$/i, "").toLowerCase();
+  return base.replace(/_?(Tests?|Spec)$/i, "").toLowerCase();
 }
 function commonDir(paths) {
   if (paths.length === 0) return "";
@@ -3246,6 +3258,7 @@ async function prepare(args) {
     credSource: scope.credentialSource,
     carried,
     ruleSources: rules.sources,
+    unmatchableGlobs: backslashGlobs(rules),
     policies: scope.policies,
     builds: scope.builds,
     intent: scope.intent,
@@ -3308,6 +3321,9 @@ function formatSummary(input) {
   }
   if (ruleSources.length > 0) {
     lines.push(`  rules: ${ruleSources.join(", ")}`);
+  }
+  for (const glob of input.unmatchableGlobs) {
+    lines.push(`  WARNING: ${glob} contains a backslash and will not match; separate directories with "/"`);
   }
   lines.push(`  depth: ${meta.depth ?? "standard"}`);
   lines.push(
@@ -3504,6 +3520,9 @@ function validateFinding(raw, index, knownPaths) {
     if (!raw[field] || !String(raw[field]).trim()) {
       fail(`${where}: "${field}" is required and must be non-empty.`);
     }
+  }
+  if (raw.preExisting != null && typeof raw.preExisting !== "boolean") {
+    fail(`${where}: "preExisting" must be true or false.`);
   }
   const verification = validateVerification(raw.verification, where);
   if (assertsDependencyApi(raw.problem, raw.fix) && verification === void 0) {
@@ -5919,6 +5938,9 @@ async function rulesCheck(positional, flags) {
   lines.push(
     resolved.sources.length > 0 ? `rule files: ${resolved.sources.join(", ")}` : "rule files: none (built-in rules only)"
   );
+  for (const glob of backslashGlobs(resolved)) {
+    lines.push(`WARNING: ${glob} contains a backslash and will not match; separate directories with "/"`);
+  }
   if (isExcludedByRules(path, resolved)) {
     lines.push("excluded: yes \u2014 this path is skipped before review");
     return lines.join("\n");

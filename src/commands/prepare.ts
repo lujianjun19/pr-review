@@ -26,7 +26,7 @@ import { estimateTokens, triage } from "../core/triage.ts";
 import { summarizeStatuses } from "../core/checks.ts";
 import { batchOptionsFor, buildBatches } from "../core/batch.ts";
 import { renderPayload } from "../core/payload.ts";
-import { loadRules } from "../core/rules.ts";
+import { backslashGlobs, loadRules } from "../core/rules.ts";
 import { collapseGeneratedDuplicates } from "../core/generated.ts";
 import { RunStore, runDirFor } from "../core/store.ts";
 import { SNAPSHOT_FILE_LIMIT, captureWorktree, type WorktreeSnapshot } from "../core/snapshot.ts";
@@ -569,6 +569,7 @@ export async function prepare(args: PrepareArgs): Promise<string> {
     credSource: scope.credentialSource,
     carried,
     ruleSources: rules.sources,
+    unmatchableGlobs: backslashGlobs(rules),
     policies: scope.policies,
     builds: scope.builds,
     intent: scope.intent,
@@ -607,6 +608,7 @@ interface SummaryInput {
     keepUnchanged: boolean;
   };
   ruleSources: string[];
+  unmatchableGlobs: string[];
   policies?: OptionalEvidence<PolicyEvaluation>;
   builds?: OptionalEvidence<PullRequestStatus>;
   intent?: ChangeIntent;
@@ -668,6 +670,9 @@ function formatSummary(input: SummaryInput): string {
   }
   if (ruleSources.length > 0) {
     lines.push(`  rules: ${ruleSources.join(", ")}`);
+  }
+  for (const glob of input.unmatchableGlobs) {
+    lines.push(`  WARNING: ${glob} contains a backslash and will not match; separate directories with "/"`);
   }
   lines.push(`  depth: ${meta.depth ?? "standard"}`);
   lines.push(

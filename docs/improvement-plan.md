@@ -486,7 +486,30 @@ Deliberately not adopted: a separate analysis or impact model. `--intent-file`, 
 the optional **Behavior changes** section already cover requirements-aware review without calling a
 model from the toolkit.
 
-## 14. Maintenance policy
+## 14. Lessons from the open-source review CLI's shallow-history and grouping release
+
+A later release of the same open-source review CLI rejected commit reviews across a shallow
+boundary, warned about backslashes in glob patterns, grouped test and source files using diff
+evidence, and accepted tool arguments of the wrong type. Each gap below was reproduced against
+`prr`, or read from its source, and then fixed with a regression test.
+
+| # | Gap in `prr` | Change |
+|---|---|---|
+| 1 | Found while checking the shallow-boundary fix: fetching a pull request's commits with `--depth=1` turned a complete clone into a shallow one. The fetched branch kept one commit of history, `git merge-base` found no ancestor, and an ordinary fetch did not repair it. | `fetchCommits` limits depth only when the repository is already shallow. `git fetch --unshallow` repairs a clone affected earlier. |
+| 2 | A rule, `exclude`, `alwaysHuman` or `riskPaths` glob written with a backslash matched nothing, without a word. | `prepare` and `rules check` warn about it. |
+| 3 | `test_<name>` and `<name>_test` files did not share a stem with their implementation, so a batch cap or a separate test directory could split them. | Batching strips both forms. |
+| 4 | `"preExisting": "true"` was ignored, turning a pre-existing defect into a blocking one. | `prr note` rejects a non-boolean value instead of coercing it. |
+
+Open: posting is idempotent by finding id, which includes the problem text, so a re-review that
+words an earlier defect differently relies on the reviewer not to post it again. Withholding a
+finding that overlaps an open `prr` thread's lines would close this; it needs a measure of how often
+two different defects share lines first.
+
+Deliberately not adopted: the other tool's changes to its own model loop (optional planning, an
+evidence checkpoint after repeated searches) and model-based file grouping. A change to the review
+contract for these should be measured with `eval/` first.
+
+## 15. Maintenance policy
 
 Keep this plan architectural and repository-agnostic. Do not record private pull request URLs,
 organization names, repository names, customer names, local filesystem paths, tokens, or credentials

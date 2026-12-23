@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { matchesGlob } from "./glob.ts";
-import { loadRules, rulesForPath, isExcludedByRules } from "./rules.ts";
+import { loadRules, rulesForPath, isExcludedByRules, backslashGlobs, parseRuleFile } from "./rules.ts";
 
 // Isolate from the developer's own ~/.config/pr-review/rules.json, which loadRules reads as the
 // user layer: a test must not pass or fail depending on the machine it runs on.
@@ -133,4 +133,30 @@ test("an unreadable rule file fails loudly instead of being ignored", async () =
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("backslashGlobs names every pattern that would silently match nothing", () => {
+  const file = parseRuleFile(
+    JSON.stringify({
+      rules: [{ path: "src\\api\\**", rule: "r" }, { path: "src/ok/**", rule: "r" }],
+      exclude: ["gen\\**"],
+      alwaysHuman: ["infra\\**"],
+      riskPaths: [{ path: "src\\core\\**", weight: 3 }],
+    }),
+    "rules.json",
+  );
+  const resolved = {
+    entries: file.rules ?? [],
+    exclude: file.exclude ?? [],
+    alwaysHuman: file.alwaysHuman ?? [],
+    riskPaths: file.riskPaths ?? [],
+    sources: ["rules.json"],
+  };
+  assert.deepEqual(backslashGlobs(resolved), [
+    "rules: src\\api\\**",
+    "exclude: gen\\**",
+    "alwaysHuman: infra\\**",
+    "riskPaths: src\\core\\**",
+  ]);
+  assert.deepEqual(backslashGlobs({ ...resolved, entries: [], exclude: [], alwaysHuman: [], riskPaths: [] }), []);
 });

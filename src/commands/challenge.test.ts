@@ -120,6 +120,15 @@ const LOW = {
   fix: "Use toLocaleString.",
 };
 
+test("note rejects a preExisting that is not a boolean instead of ignoring it", async (t) => {
+  const { dir, cleanup } = await buildRun();
+  t.after(() => cleanup());
+  await assert.rejects(
+    () => noteJson(dir, "f.json", { findings: [{ ...PRE_EXISTING, preExisting: "true" }] }),
+    /findings\[0\]: "preExisting" must be true or false/,
+  );
+});
+
 test("challenge gate: blocking findings need an independent challenge at standard depth", async (t) => {
   const { dir, cleanup } = await buildRun();
   t.after(() => cleanup());

@@ -37,7 +37,7 @@ prr prepare --working-tree      当前未提交和未跟踪变更
 - Node.js 18+
 - Git
 - Azure DevOps 凭据：优先使用 `AZURE_DEVOPS_EXT_PAT`，否则使用 `az login`
-- 在被审查仓库的 clone 内运行
+- 在被审查仓库的 clone 内运行；只拉取固定的两个提交（浅 clone 保持浅，完整 clone 保持完整），不改动工作区
 
 运行时不依赖 `node_modules`。已构建的 `bin/prr.mjs` 是可直接分发的单文件入口。
 
@@ -131,7 +131,8 @@ glob 区分大小写。
 ```
 
 审查时项目规则从 base revision 读取：对规则文件的修改要合并后才生效；如果被审变更修改了规则或指引文件，
-`prepare` 会给出警告。`prr rules check <path>` 默认读工作区，`--rev <ref>` 读指定 revision。
+`prepare` 会给出警告。`prr rules check <path>` 默认读工作区，`--rev <ref>` 读指定 revision。glob 用 `/`
+分隔目录；写成反斜杠的模式匹配不到任何文件，`prepare` 和 `rules check` 会给出警告。
 
 ## 审查深度
 

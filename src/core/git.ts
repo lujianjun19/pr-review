@@ -154,9 +154,11 @@ export async function hasCommit(cwd: string, sha: string): Promise<boolean> {
 /**
  * Makes both pinned commits available locally.
  *
- * A shallow fetch of the two exact commits is enough for `git diff A B`, which
- * needs the trees rather than shared history, so a full clone or a deep
- * history fetch is never required. The credential is passed as a one-shot
+ * `git diff A B` needs only the two trees, so a shallow clone is enough and
+ * stays shallow. A complete clone is fetched without a depth limit: `--depth`
+ * would turn it into a shallow repository, cutting off the history of the
+ * fetched commits for every later git command, and an ordinary fetch does not
+ * repair that. The credential is passed as a one-shot
  * http.extraHeader instead of being written to any git config, and is removed
  * from the failure message, which otherwise repeats the full command line.
  */
@@ -171,13 +173,14 @@ export async function fetchCommits(
     if (!(await hasCommit(cwd, sha))) missing.push(sha);
   }
   if (missing.length === 0) return;
+  const shallow = await run("git", ["rev-parse", "--is-shallow-repository"], { cwd });
   await run(
     "git",
     [
       "-c",
       `http.extraHeader=Authorization: ${authHeader}`,
       "fetch",
-      "--depth=1",
+      ...(shallow === "true" ? ["--depth=1"] : []),
       "--no-tags",
       "--quiet",
       url,
